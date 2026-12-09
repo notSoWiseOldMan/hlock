@@ -2437,6 +2437,12 @@ fn agent_run(
     Ok(json_str(serde_json::json!(out)))
 }
 
+/// Configure whether hlock follows symlinks inside skill directories (`--trust-symlink`).
+#[pyfunction]
+fn set_trust_symlinks(trust: bool) {
+    core::fsutil::set_trust_symlinks(trust);
+}
+
 #[pymodule]
 fn _hlock(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyManifest>()?;
@@ -2512,6 +2518,7 @@ fn _hlock(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(secret_status, m)?)?;
     m.add_function(wrap_pyfunction!(secret_set, m)?)?;
     m.add_function(wrap_pyfunction!(secret_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(set_trust_symlinks, m)?)?;
     m.add_function(wrap_pyfunction!(sync_dockerfile, m)?)?;
     m.add_function(wrap_pyfunction!(launch_prepare, m)?)?;
     m.add_function(wrap_pyfunction!(run_code_harness, m)?)?;

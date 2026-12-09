@@ -8,11 +8,45 @@
 //! - [`write_atomic`] and [`write_private`] write by rename, the latter as 0600 from the start.
 //! - [`shell_quote`] quotes a word for `sh`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
+
+static TRUST_SYMLINKS: AtomicBool = AtomicBool::new(false);
+
+/// Configure whether hlock trusts symlinks inside skill directories (`--trust-symlink`).
+pub fn set_trust_symlinks(trust: bool) {
+    TRUST_SYMLINKS.store(trust, Ordering::Relaxed);
+}
+
+/// Whether hlock currently trusts symlinks inside skill directories.
+pub fn trust_symlinks() -> bool {
+    TRUST_SYMLINKS.load(Ordering::Relaxed)
+}
+
+/// Metadata lookup function used for entries inside a skill directory.
+pub type MetadataFn = fn(&Path) -> std::io::Result<fs::Metadata>;
+
+/// hlock's default entry metadata lookup: inspects the entry itself without following
+/// symlinks.
+pub fn custom_symlink_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    fs::symlink_metadata(path)
+}
+
+/// Return the metadata lookup function for entries inside a skill directory: the OS
+/// symlink-following `fs::metadata` when `trust_symlink` is enabled, or hlock's
+/// non-following `custom_symlink_metadata` by default.
+pub fn skill_metadata_fn(trust_symlink: bool) -> MetadataFn {
+    if trust_symlink {
+        |path| fs::metadata(path)
+    } else {
+        custom_symlink_metadata
+    }
+}
 
 /// A single, plain path component: no separators, not `.` or `..`, not empty. For names
 /// that become directory or file names (task ids, skill names, harness names).
@@ -118,22 +152,81 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<usize> {
 }
 
 /// Copy `from` (a file or directory tree) to `to`, letting the OS resolve a symlink at
-/// `from` itself while still skipping symlinks inside the tree and replacing symlinks at
-/// `to`. Used for installed or local skill directories that may be symlinked across
-/// harnesses.
+/// `from` itself. Interior symlinks follow the active `--trust-symlink` setting (skipped
+/// by default; followed via OS `fs::metadata` when trusted). Symlinks already at `to` are
+/// always replaced rather than written through.
 pub fn copy_tree_root(from: &Path, to: &Path) -> Result<usize> {
-    let meta = fs::metadata(from)?;
-    copy_tree_with_meta(from, to, &meta)
+    copy_tree_root_with(from, to, trust_symlinks())
 }
 
-fn copy_tree_with_meta(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<usize> {
+/// Like [`copy_tree_root`], with an explicit `trust_symlink` setting for interior entries.
+pub fn copy_tree_root_with(from: &Path, to: &Path, trust_symlink: bool) -> Result<usize> {
+    let meta = fs::metadata(from)?;
+    let meta_fn = skill_metadata_fn(trust_symlink);
+    let mut active_dirs = BTreeSet::new();
+    if trust_symlink && meta.is_dir() {
+        if let Ok(real_dir) = fs::canonicalize(from) {
+            active_dirs.insert(real_dir);
+        }
+    }
+    copy_tree_entries(from, to, &meta, meta_fn, trust_symlink, &mut active_dirs)
+}
+
+fn copy_tree_entries(
+    from: &Path,
+    to: &Path,
+    meta: &fs::Metadata,
+    meta_fn: MetadataFn,
+    trust_symlink: bool,
+    active_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<usize> {
     if meta.is_dir() {
         clear_symlink(to)?;
         fs::create_dir_all(to)?;
         let mut copied_count = 0;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
-            copied_count += copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            let child_path = entry.path();
+            let child_meta = match meta_fn(&child_path) {
+                Ok(child_meta) => child_meta,
+                Err(io_err) if trust_symlink && io_err.kind() == std::io::ErrorKind::NotFound => {
+                    if fs::symlink_metadata(&child_path).is_ok_and(|link_meta| link_meta.file_type().is_symlink()) {
+                        continue;
+                    }
+                    return Err(io_err.into());
+                }
+                Err(io_err) => return Err(io_err.into()),
+            };
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() && trust_symlink {
+                let Ok(real_child) = fs::canonicalize(&child_path) else {
+                    continue;
+                };
+                if !active_dirs.insert(real_child.clone()) {
+                    continue;
+                }
+                let result = copy_tree_entries(
+                    &child_path,
+                    &to.join(entry.file_name()),
+                    &child_meta,
+                    meta_fn,
+                    trust_symlink,
+                    active_dirs,
+                );
+                active_dirs.remove(&real_child);
+                copied_count += result?;
+            } else {
+                copied_count += copy_tree_entries(
+                    &child_path,
+                    &to.join(entry.file_name()),
+                    &child_meta,
+                    meta_fn,
+                    trust_symlink,
+                    active_dirs,
+                )?;
+            }
         }
         Ok(copied_count)
     } else if meta.is_file() {
@@ -146,6 +239,11 @@ fn copy_tree_with_meta(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<us
     } else {
         Ok(0) // FIFOs, sockets, devices
     }
+}
+
+fn copy_tree_with_meta(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<usize> {
+    let mut active_dirs = BTreeSet::new();
+    copy_tree_entries(from, to, meta, custom_symlink_metadata, false, &mut active_dirs)
 }
 
 /// Remove `p` if it's a symlink, so a following write creates a real file.
@@ -176,6 +274,32 @@ pub fn read_regular(p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
 /// [`read_regular`] as (lossy) text.
 pub fn read_regular_text(p: &Path, max: usize) -> std::io::Result<String> {
     read_regular(p, max).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Read up to `max` bytes of a file inside a skill directory, using `skill_metadata_fn`
+/// so symlinks are refused by default and followed when `trust_symlink` is enabled.
+/// FIFOs, sockets, and devices are always refused.
+pub fn read_skill_file(path: &Path, max: usize, trust_symlink: bool) -> std::io::Result<Vec<u8>> {
+    let meta = skill_metadata_fn(trust_symlink)(path)?;
+    if !meta.is_file() {
+        let what = if meta.file_type().is_symlink() { "a symlink" } else { "not a regular file" };
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is {what}", path.display())));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        let flags = if trust_symlink { libc::O_NONBLOCK } else { libc::O_NOFOLLOW | libc::O_NONBLOCK };
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, flags);
+    }
+    let mut buf = Vec::new();
+    opts.open(path)?.take(max as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// [`read_skill_file`] as (lossy) text.
+pub fn read_skill_text(path: &Path, max: usize, trust_symlink: bool) -> std::io::Result<String> {
+    read_skill_file(path, max, trust_symlink).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn temp_beside(path: &Path) -> PathBuf {
@@ -343,6 +467,44 @@ mod tests {
         assert_eq!(copy_tree_root(&base.join("link"), &base.join("dest")).unwrap(), 1);
         assert_eq!(fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "ok");
         assert!(!base.join("dest/sub/leak").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_root_with_trust_symlink_follows_interior_symlinks_and_avoids_loops() {
+        let base = tmp("copy-trust-symlink");
+        fs::create_dir_all(base.join("target/sub")).unwrap();
+        fs::write(base.join("target/SKILL.md"), "ok").unwrap();
+        fs::write(base.join("shared.txt"), "linked").unwrap();
+        std::os::unix::fs::symlink(base.join("shared.txt"), base.join("target/sub/shared.txt")).unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("target/sub/loop")).unwrap();
+
+        assert_eq!(copy_tree_root_with(&base.join("target"), &base.join("dest"), true).unwrap(), 2);
+        assert_eq!(fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "ok");
+        assert_eq!(fs::read_to_string(base.join("dest/sub/shared.txt")).unwrap(), "linked");
+        // dangling interior symlink is skipped when trusting symlinks
+        std::os::unix::fs::symlink(base.join("does-not-exist"), base.join("target/sub/dangling")).unwrap();
+        assert_eq!(copy_tree_root_with(&base.join("target"), &base.join("dest2"), true).unwrap(), 2);
+        assert!(!base.join("dest2/sub/dangling").exists());
+        // missing source still propagates error
+        assert!(copy_tree_root_with(&base.join("missing"), &base.join("dest3"), true).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_skill_file_respects_trust_symlink_and_refuses_fifos() {
+        let base = tmp("read-skill");
+        fs::write(base.join("target.txt"), "hello world").unwrap();
+        std::os::unix::fs::symlink(base.join("target.txt"), base.join("link.txt")).unwrap();
+        assert!(read_skill_file(&base.join("link.txt"), 100, false).is_err());
+        assert_eq!(read_skill_file(&base.join("link.txt"), 5, true).unwrap(), b"hello");
+
+        let fifo = std::ffi::CString::new(base.join("pipe").to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_skill_file(&base.join("pipe"), 100, true).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
