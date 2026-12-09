@@ -949,6 +949,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn translate_skips_vendored_skill_symlink_pointing_outside_lock_dir() {
+        let base = tmp("translate-vendored-link");
+        let outside = base.join("outside-skill");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "secret").unwrap();
+        let project = base.join("project");
+        std::fs::create_dir_all(project.join(".hlock/vendor/skills")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".hlock/vendor/skills/leak")).unwrap();
+
+        let ctx = Ctx { home: base.join("home"), cwd: project.clone(), env: [("HLOCK_KEYCHAIN".to_string(), "0".to_string())].into(), path: vec![] };
+        let reg = Registry::builtin();
+        let target = reg.harness("claude-code").unwrap();
+        let lock = Lockfile {
+            skill: vec![crate::lockfile::Skill { name: "leak".into(), origin: "local".into(), vendored: Some(".hlock/vendor/skills/leak".into()), enabled: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let root = base.join("root");
+        let mut prep = LaunchPrep::default();
+        translate(&lock, &project.join("harness.lock"), None, target, &ctx, &root, &ctx, &mut prep, &Gate { blocked: Vec::new(), allow_hidden: Vec::new() }).unwrap();
+        assert!(!root.join("skills/leak").exists(), "vendored symlink pointing outside lock_dir must not be copied");
+        assert!(prep.notes.iter().any(|note| note.contains("skill leak has no local copy")), "{:?}", prep.notes);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn configs_with_secrets_are_private_from_the_start() {
         use std::os::unix::fs::PermissionsExt;
         let d = tmp("private");

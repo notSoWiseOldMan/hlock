@@ -2542,6 +2542,54 @@ mod tests {
         assert!(evil_step.reason.contains("outside Claude Code's skill directories"), "{evil_step:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_handles_nested_dangling_and_extra_symlinked_skills() {
+        let (_dir, ctx) = sandbox("symlink-exec");
+        let shared = ctx.home.join(".agents/skills/nested");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: nested\n---\n").unwrap();
+
+        let claude_skills = ctx.home.join(".claude/skills");
+        std::fs::create_dir_all(claude_skills.join("team")).unwrap();
+        std::os::unix::fs::symlink(&shared, claude_skills.join("team/nested")).unwrap();
+
+        // a dangling symlink at a locked skill destination should be backed up and replaced
+        std::os::unix::fs::symlink(ctx.home.join("does-not-exist"), claude_skills.join("dangling")).unwrap();
+        vendor(&ctx, ".hlock/vendor/dangling/SKILL.md", "---\nname: dangling\n---\n");
+
+        // an extra unlocked symlinked skill should be moved aside cleanly by --exact
+        let extra_target = ctx.home.join(".agents/skills/extra");
+        std::fs::create_dir_all(&extra_target).unwrap();
+        std::fs::write(extra_target.join("SKILL.md"), "---\nname: extra\n---\n").unwrap();
+        std::os::unix::fs::symlink(&extra_target, claude_skills.join("extra")).unwrap();
+
+        let lock = Lockfile {
+            harness: Harness { name: "claude-code".into(), ..Default::default() },
+            skill: vec![
+                Skill { name: "nested".into(), origin: "local".into(), path: Some("{root}/skills/team/nested".into()), digest: Some(tree_digest(&shared)), enabled: true, ..Default::default() },
+                Skill { name: "dangling".into(), origin: "local".into(), path: Some("{root}/skills/dangling".into()), vendored: Some(".hlock/vendor/dangling".into()), digest: Some(tree_digest(&ctx.cwd.join(".hlock/vendor/dangling"))), enabled: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let reg = Registry::builtin();
+        let opts = SyncOptions { in_place: true, exact: true, ..Default::default() };
+        let plan = super::plan(&lock, &ctx.cwd.join("harness.lock"), &reg, &ctx, &opts).unwrap();
+
+        assert_eq!(step(&plan, "skill:nested").status, "satisfied");
+        let dangling_step = step(&plan, "skill:dangling");
+        assert_eq!(dangling_step.status, "auto");
+        run_step(dangling_step, &ctx).unwrap();
+        assert!(claude_skills.join("dangling/SKILL.md").is_file());
+        assert!(std::fs::symlink_metadata(claude_skills.join("dangling.hlock-bak")).is_ok());
+
+        let extra_step = step(&plan, "skill-extra:extra");
+        run_step(extra_step, &ctx).unwrap();
+        assert!(std::fs::symlink_metadata(claude_skills.join("extra")).is_err());
+        assert!(std::fs::symlink_metadata(claude_skills.join("extra.hlock-bak")).is_ok());
+        assert!(extra_target.join("SKILL.md").is_file(), "moving symlink aside must not delete its target");
+    }
+
     #[test]
     fn plugins_from_a_pulled_lock_install_only_with_install() {
         let (dir, mut ctx) = sandbox("pulled-plugins");

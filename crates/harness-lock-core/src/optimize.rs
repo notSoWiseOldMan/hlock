@@ -1004,6 +1004,41 @@ mod tests {
         assert_eq!(tl.subagent[0].vendored.as_deref(), Some("cand/subagents/reviewer.md"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_seed_skips_vendored_skill_symlink_but_copies_local_skill_symlink() {
+        let base = tmp("seed-symlinks");
+        let outside = base.join("outside-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "---\nname: leak\n---\nsecret\n").unwrap();
+
+        let project = base.join("project");
+        let shared = project.join(".agents/skills/local");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: local\n---\nok\n").unwrap();
+        std::fs::create_dir_all(project.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(&shared, project.join(".claude/skills/local")).unwrap();
+
+        std::fs::create_dir_all(project.join(".hlock/vendor/skills")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".hlock/vendor/skills/leak")).unwrap();
+
+        let lock = Lockfile {
+            skill: vec![
+                crate::lockfile::Skill { name: "leak".into(), vendored: Some(".hlock/vendor/skills/leak".into()), enabled: true, ..Default::default() },
+                crate::lockfile::Skill { name: "local".into(), path: Some(".claude/skills/local".into()), enabled: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let seed_dir = base.join("seed");
+        let edit = vec!["skill".to_string()];
+        let spec = write_seed(Some(&lock), None, &project, "claude-code", "CLAUDE.md", &edit, &seed_dir).unwrap();
+        assert!(!spec.components.iter().any(|comp| comp.name == "leak"), "vendored skill symlink must not be copied into seed");
+        assert!(!seed_dir.join("skills/leak").exists());
+        assert!(spec.components.iter().any(|comp| comp.name == "local"));
+        assert_eq!(std::fs::read_to_string(seed_dir.join("skills/local/SKILL.md")).unwrap(), "---\nname: local\n---\nok\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn the_sign_test() {
         assert!((sign_test(5, 0) - 1.0 / 32.0).abs() < 1e-12);
