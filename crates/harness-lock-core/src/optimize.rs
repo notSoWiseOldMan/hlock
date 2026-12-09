@@ -241,7 +241,7 @@ pub fn write_seed(base: Option<&Lockfile>, profile: Option<&crate::profiles::Har
         if is_vendored {
             crate::fsutil::copy_tree(&dir, &dest.join(&id))?;
         } else {
-            crate::fsutil::copy_tree_root(&dir, &dest.join(&id))?;
+            crate::fsutil::copy_tree_root_with(&dir, &dest.join(&id), s.follows_symlinks())?;
         }
         let why = if !can("skill") {
             Some("not in [tune] edit".to_string())

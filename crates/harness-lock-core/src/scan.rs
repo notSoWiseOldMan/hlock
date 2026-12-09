@@ -270,14 +270,21 @@ pub fn scan_value(v: &serde_json::Value, file: &str) -> Vec<Finding> {
     out
 }
 
-/// Files under `root` (or `root` itself), sorted, skipping `.git`. Interior symlinks
-/// follow the active `--trust-symlink` setting (skipped by default; resolved via OS
-/// `fs::metadata` with loop protection when trusted).
+/// Files under `root` (or `root` itself), sorted, skipping `.git`. A symlink at `root` is
+/// followed; symlinks inside it follow the active `--trust-symlink` setting (skipped by
+/// default; resolved via OS `fs::metadata` with loop protection when trusted). Reading
+/// more is never less safe here: these are the files a scan reads.
 fn files(root: &Path) -> Vec<PathBuf> {
-    files_with(root, crate::fsutil::trust_symlinks())
+    files_with(root, crate::fsutil::trust_symlinks(), true)
 }
 
-fn files_with(root: &Path, trust_symlink: bool) -> Vec<PathBuf> {
+/// Files under `root` (or `root` itself), following a symlink at `root` and, when
+/// `trust_symlink`, the symlinks inside it.
+pub(crate) fn files_in(root: &Path, trust_symlink: bool) -> Vec<PathBuf> {
+    files_with(root, trust_symlink, true)
+}
+
+fn files_with(root: &Path, trust_symlink: bool, follow_root: bool) -> Vec<PathBuf> {
     fn rec(
         dir: &Path,
         meta_fn: crate::fsutil::MetadataFn,
@@ -314,7 +321,8 @@ fn files_with(root: &Path, trust_symlink: bool) -> Vec<PathBuf> {
     let meta_fn = crate::fsutil::skill_metadata_fn(trust_symlink);
     let mut active_dirs = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    match std::fs::metadata(root) {
+    let root_meta = if follow_root { std::fs::metadata(root) } else { std::fs::symlink_metadata(root) };
+    match root_meta {
         Ok(meta) if meta.is_file() => out.push(root.to_path_buf()),
         Ok(meta) if meta.is_dir() => {
             if trust_symlink {
@@ -341,10 +349,11 @@ pub fn scan_path(root: &Path, label: &str) -> Vec<Finding> {
     scan_path_with(root, label, crate::fsutil::trust_symlinks())
 }
 
-fn scan_path_with(root: &Path, label: &str, trust_symlink: bool) -> Vec<Finding> {
+/// [`scan_path`], following the symlinks inside `root` when `trust_symlink`.
+pub fn scan_path_with(root: &Path, label: &str, trust_symlink: bool) -> Vec<Finding> {
     let mut out = Vec::new();
     let is_file = root.is_file();
-    for f in files_with(root, trust_symlink) {
+    for f in files_with(root, trust_symlink, true) {
         let name = if is_file {
             label.to_string()
         } else {
@@ -437,11 +446,13 @@ pub fn strip(text: &str) -> String {
 }
 
 /// Strip the hidden characters from every text file under `root` (or `root` itself).
-/// Returns the files changed.
+/// Returns the files changed. It writes, so it never goes through a symlink, at `root` or
+/// inside it, whatever `--trust-symlink` says: a link could lead to a copy other harnesses
+/// share, or out of the project.
 pub fn strip_path(root: &Path) -> crate::error::Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
-    for f in files(root) {
-        let Ok(bytes) = crate::fsutil::read_skill_file(&f, MAX_SCAN, crate::fsutil::trust_symlinks()) else { continue };
+    for f in files_with(root, false, false) {
+        let Ok(bytes) = crate::fsutil::read_regular(&f, MAX_SCAN) else { continue };
         if bytes.contains(&0) {
             continue;
         }
@@ -541,6 +552,9 @@ mod tests {
         let findings = scan_path(&base.join("link"), "skill");
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "skill/SKILL.md");
+        // strip writes, so it never goes through the link at the root
+        assert!(strip_path(&base.join("link")).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(base.join("target/SKILL.md")).unwrap(), "x\u{202E}y");
         let trusted_findings = scan_path_with(&base.join("link"), "skill", true);
         assert_eq!(trusted_findings.len(), 2, "trusted symlinked file must be scanned for hidden chars");
         assert!(trusted_findings.iter().any(|finding| finding.file == "skill/leak.md" && finding.codepoint == "U+202E"));

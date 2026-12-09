@@ -411,6 +411,7 @@ takes a `lock` path (default `harness.lock`) and returns JSON, except `trust_app
 | `trust_approve(lock=…, only=None, deny=False)` | Approve (or deny) those in `only` (names or digests), else every one not yet trusted; returns how many changed |
 | `policy_check(lock=…)` | The project policy's `enforcement`, `files` and `violations` for the lock |
 | `export_sbom(lock=…, format="cyclonedx")` | The lock as CycloneDX 1.6 or (`"spdx"`) SPDX 2.3 JSON |
+| `set_trust_symlinks(trust)` | What `--trust-symlink` sets for this process: whether pinning follows symlinks inside skill directories. Until it's called, `HLOCK_TRUST_SYMLINK` decides. Skills already pinned are read as their lock entry says |
 
 ### Lint
 

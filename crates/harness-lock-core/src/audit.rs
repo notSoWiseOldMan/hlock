@@ -121,7 +121,8 @@ pub fn scan_capture(lock: &mut Lockfile, profile: &HarnessProfile, ctx: &Ctx, ve
     };
     for s in lock.skill.iter_mut().filter(|s| !matches!(s.origin.as_str(), "harness-builtin" | "bundled")) {
         let Some(path) = s.path.as_deref().map(|p| ctx.expand(p, Some(&root))) else { continue };
-        let f = crate::scan::scan_path(&path, s.path.as_deref().unwrap_or(&s.name));
+        // a skill pinned following its symlinks is scanned the same way
+        let f = crate::scan::scan_path_with(&path, s.path.as_deref().unwrap_or(&s.name), s.follows_symlinks() || crate::fsutil::trust_symlinks());
         note("skill", &s.name, &f);
         s.scan = Some(crate::scan::summary(&f));
     }

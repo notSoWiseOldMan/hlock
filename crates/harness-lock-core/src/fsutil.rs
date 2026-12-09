@@ -12,20 +12,29 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::error::{Error, Result};
 
-static TRUST_SYMLINKS: AtomicBool = AtomicBool::new(false);
+/// 0: not set (read `HLOCK_TRUST_SYMLINK`), 1: off, 2: on.
+static TRUST_SYMLINKS: AtomicU8 = AtomicU8::new(0);
 
 /// Configure whether hlock trusts symlinks inside skill directories (`--trust-symlink`).
 pub fn set_trust_symlinks(trust: bool) {
-    TRUST_SYMLINKS.store(trust, Ordering::Relaxed);
+    TRUST_SYMLINKS.store(if trust { 2 } else { 1 }, Ordering::Relaxed);
 }
 
-/// Whether hlock currently trusts symlinks inside skill directories.
+/// Whether hlock currently trusts symlinks inside skill directories: what
+/// [`set_trust_symlinks`] set, else `HLOCK_TRUST_SYMLINK`, so a process the CLI starts
+/// (or a Python caller that never set it) sees the same setting.
+///
+/// It decides how `pin` reads a skill with symlinks inside it, which the lock then
+/// records per skill (`symlinks = "follow"`); checks of a pinned skill go by the lock.
 pub fn trust_symlinks() -> bool {
-    TRUST_SYMLINKS.load(Ordering::Relaxed)
+    match TRUST_SYMLINKS.load(Ordering::Relaxed) {
+        0 => std::env::var("HLOCK_TRUST_SYMLINK").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+        n => n == 2,
+    }
 }
 
 /// Metadata lookup function used for entries inside a skill directory.
@@ -152,14 +161,15 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<usize> {
 }
 
 /// Copy `from` (a file or directory tree) to `to`, letting the OS resolve a symlink at
-/// `from` itself. Interior symlinks follow the active `--trust-symlink` setting (skipped
-/// by default; followed via OS `fs::metadata` when trusted). Symlinks already at `to` are
-/// always replaced rather than written through.
+/// `from` itself. Symlinks inside it are skipped, as [`copy_tree`] does; symlinks already
+/// at `to` are replaced rather than written through.
 pub fn copy_tree_root(from: &Path, to: &Path) -> Result<usize> {
-    copy_tree_root_with(from, to, trust_symlinks())
+    copy_tree_root_with(from, to, false)
 }
 
-/// Like [`copy_tree_root`], with an explicit `trust_symlink` setting for interior entries.
+/// Like [`copy_tree_root`], also following symlinks inside `from` when `trust_symlink`
+/// (a skill the lock records as `symlinks = "follow"`). Never pass `true` for content
+/// hlock fetched: a link in a cloned repo could point anywhere on this machine.
 pub fn copy_tree_root_with(from: &Path, to: &Path, trust_symlink: bool) -> Result<usize> {
     let meta = fs::metadata(from)?;
     let meta_fn = skill_metadata_fn(trust_symlink);

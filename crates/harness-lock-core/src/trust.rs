@@ -393,10 +393,10 @@ fn script_executables(lock: &Lockfile, lock_dir: &Path, profile: Option<&Harness
     for s in lock.skill.iter().filter(|s| s.enabled && !matches!(s.origin.as_str(), "harness-builtin" | "bundled")) {
         // content counts only when it's what the lock pins: vendored (checked by `audit`),
         // stored by digest, or an installed copy with the pinned digest
-        let here = contents.iter().find(|c| c.kind == "skill" && c.name == s.name).filter(|c| c.from != "installed" || s.digest.as_ref().is_none_or(|d| &crate::capture::tree_digest(&c.path) == d));
+        let here = contents.iter().find(|c| c.kind == "skill" && c.name == s.name).filter(|c| c.from != "installed" || s.digest.as_ref().is_none_or(|d| &crate::capture::skill_digest(&c.path, s) == d));
         let label = here.map(|c| c.label.clone()).unwrap_or_else(|| s.source.clone().or(s.path.clone()).unwrap_or_else(|| format!("skills/{}", s.name)));
         let files = match (here, &s.scripts) {
-            (Some(c), _) => Some(crate::capture::skill_scripts(&c.path)),
+            (Some(c), _) => Some(crate::capture::locked_skill_scripts(&c.path, s)),
             (None, Some(listed)) => Some(listed.clone()),
             (None, None) if s.digest.is_some() && (s.source.is_some() || s.dep.declared) => None,
             (None, None) => continue,
@@ -406,7 +406,7 @@ fn script_executables(lock: &Lockfile, lock_dir: &Path, profile: Option<&Harness
             Some(f) => format!("{}/scripts: {}", label.trim_end_matches('/'), f.join(", ")),
             None => format!("{label} (not fetched yet: its scripts can't be listed)"),
         };
-        let pinned = s.digest.clone().or_else(|| here.map(|c| crate::capture::tree_digest(&c.path))).unwrap_or_default();
+        let pinned = s.digest.clone().or_else(|| here.map(|c| crate::capture::skill_digest(&c.path, s))).unwrap_or_default();
         out.push(Executable {
             kind: "script".into(),
             name: s.name.clone(),

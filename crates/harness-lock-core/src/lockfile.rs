@@ -268,8 +268,20 @@ pub struct Skill {
     /// skill's digest, and checked against what's fetched. Unset in a lock older than this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<String>>,
+    /// `follow` when the skill was pinned with `--trust-symlink` and has symlinks inside it:
+    /// its digest, scripts and vendored copy include what those links point to, and every
+    /// later check of it reads it the same way, whatever the flag says then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlinks: Option<String>,
     #[serde(flatten)]
     pub dep: Declared,
+}
+
+impl Skill {
+    /// Whether this skill's tree is read following the symlinks inside it (`symlinks = "follow"`).
+    pub fn follows_symlinks(&self) -> bool {
+        self.symlinks.as_deref() == Some("follow")
+    }
 }
 
 fn default_true() -> bool {

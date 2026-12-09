@@ -8,6 +8,7 @@
 |---|---|---|
 | `HLOCK_MANIFEST` | the nearest `harness.toml` | Same as `-m/--manifest` |
 | `HLOCK_LOCKFILE` | `harness.lock` next to the manifest | Same as `--lock` |
+| `HLOCK_TRUST_SYMLINK` | unset | `1` (or `true`, `yes`, `on`): same as `--trust-symlink`. The Python API reads it too, until `set_trust_symlinks()` is called |
 | `HLOCK_HARNESS` | unset | Target harness, between `--harness` and `[target] harness` in precedence. See [Harnesses](../guides/harnesses.md#target-a-harness). |
 | `HLOCK_PROFILE_PATH` | unset | Extra profile directories (`:`-separated). See [Harness profiles](../guides/harness-profiles.md). |
 | `HLOCK_APP_DIRS` | `/Applications`, `~/Applications` | Where hlock looks for [desktop app](../guides/harnesses.md#desktop-apps) bundles on macOS (`:`-separated) |

@@ -682,7 +682,8 @@ pub fn pack(dir: &Path) -> Result<Packed> {
             match std::fs::symlink_metadata(&from) {
                 Ok(m) if m.file_type().is_symlink() => warnings.push(format!("{p} is a symlink; left out")),
                 Ok(m) if m.is_dir() => {
-                    for f in crate::scan::text_files(&from) {
+                    // pulled content: its symlinks are never followed
+                    for f in crate::scan::files_in(&from, false) {
                         if let Ok(r) = f.strip_prefix(dir) {
                             entries.push((r.to_string_lossy().replace('\\', "/"), f));
                         }

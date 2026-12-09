@@ -784,12 +784,14 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
 }
 
 /// Files under `dir` (sorted, relative), skipping VCS metadata and OS litter.
-/// Symlinks inside it follow the active `--trust-symlink` setting: skipped and listed in
-/// the second vector by default, or resolved via OS `fs::metadata` (with loop protection)
-/// when trusted.
+/// Symlinks inside it are never followed (a link to `~/.ssh` isn't vendored, and a link
+/// to a parent can't loop); they're listed in the second vector.
 fn walk(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    walk_with(dir, crate::fsutil::trust_symlinks())
+    walk_with(dir, false)
 }
+
+/// [`walk`], following symlinks inside `dir` when `trust_symlink` (with loop protection).
+/// A link that can't be followed (dangling, unreadable) is still listed in the second vector.
 
 fn walk_with(dir: &Path, trust_symlink: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
     fn rec(
@@ -811,6 +813,7 @@ fn walk_with(dir: &Path, trust_symlink: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
             let rel = || entry_path.strip_prefix(base).map(Path::to_path_buf).ok();
             match meta_fn(&entry_path) {
                 Ok(meta) if meta.file_type().is_symlink() => links.extend(rel()),
+                Err(_) if std::fs::symlink_metadata(&entry_path).is_ok_and(|m| m.file_type().is_symlink()) => links.extend(rel()),
                 Ok(meta) if meta.is_dir() => {
                     if trust_symlink {
                         let Ok(real_dir) = std::fs::canonicalize(&entry_path) else { continue };
@@ -846,6 +849,11 @@ pub(crate) fn walk_files(dir: &Path) -> Vec<PathBuf> {
     walk(dir).0
 }
 
+/// Whether there are symlinks inside `dir` (not counting `dir` itself).
+pub(crate) fn has_interior_symlinks(dir: &Path) -> bool {
+    !walk(dir).1.is_empty()
+}
+
 #[cfg(unix)]
 pub(crate) fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -862,23 +870,47 @@ pub(crate) fn is_executable(_p: &Path) -> bool {
 /// The files in a skill's `scripts/` directory, relative to it and sorted: what the skill
 /// can run.
 pub fn skill_scripts(skill: &Path) -> Vec<String> {
+    skill_scripts_with(skill, false)
+}
+
+/// [`skill_scripts`], reading the skill as the copy, digest and vendoring of it do: with
+/// `trust_symlink`, a `scripts/` that is a symlink and links inside it are followed, so
+/// every script that gets copied is listed (and gated).
+pub fn skill_scripts_with(skill: &Path, trust_symlink: bool) -> Vec<String> {
     let dir = skill.join("scripts");
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+    let meta = if trust_symlink { std::fs::metadata(&dir) } else { std::fs::symlink_metadata(&dir) };
+    if !meta.is_ok_and(|meta| meta.is_dir()) {
         return Vec::new();
     }
-    crate::scan::text_files(&dir).iter().filter_map(|p| p.strip_prefix(&dir).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).collect()
+    crate::scan::files_in(&dir, trust_symlink).iter().filter_map(|p| p.strip_prefix(&dir).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).collect()
+}
+
+/// The scripts of a pinned skill, read the way the lock says ([`Skill::follows_symlinks`]).
+pub fn locked_skill_scripts(skill: &Path, s: &Skill) -> Vec<String> {
+    skill_scripts_with(skill, s.follows_symlinks())
 }
 
 pub fn tree_digest(dir: &Path) -> String {
-    tree_digest_checked(dir).0
+    tree_digest_checked(dir, false).0
+}
+
+/// [`tree_digest`], following symlinks inside `dir` when `trust_symlink`.
+pub fn tree_digest_with(dir: &Path, trust_symlink: bool) -> String {
+    tree_digest_checked(dir, trust_symlink).0
+}
+
+/// The digest of a pinned skill's tree, read the way the lock says: the same whether or
+/// not `--trust-symlink` is passed now.
+pub fn skill_digest(dir: &Path, s: &Skill) -> String {
+    tree_digest_with(dir, s.follows_symlinks())
 }
 
 /// [`tree_digest`], and the files it couldn't read. An unreadable file is digested as
 /// unreadable, never as empty, so it can't match an empty file.
-fn tree_digest_checked(dir: &Path) -> (String, Vec<String>) {
+fn tree_digest_checked(dir: &Path, trust_symlink: bool) -> (String, Vec<String>) {
     let mut acc = String::new();
     let mut unreadable = Vec::new();
-    for rel in walk_files(dir) {
+    for rel in walk_with(dir, trust_symlink).0 {
         let p = dir.join(&rel);
         let digest = match std::fs::read(&p) {
             Ok(bytes) => sha256_bytes(&bytes),
@@ -895,9 +927,10 @@ fn tree_digest_checked(dir: &Path) -> (String, Vec<String>) {
 const MAX_VENDOR_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Vendor the files under `dir` as `dest/…`: all of them, or none (an unreadable file
-/// is an error, not an empty file). Symlinks aren't followed; each one is a warning.
-pub(crate) fn vendor_tree(dir: &Path, dest: &str, out: &mut Vec<VendorFile>, warnings: &mut Vec<String>) -> std::result::Result<(), String> {
-    let (files, links) = walk(dir);
+/// is an error, not an empty file). Symlinks aren't followed unless `trust_symlink`; each
+/// one left out is a warning.
+pub(crate) fn vendor_tree(dir: &Path, dest: &str, trust_symlink: bool, out: &mut Vec<VendorFile>, warnings: &mut Vec<String>) -> std::result::Result<(), String> {
+    let (files, links) = walk_with(dir, trust_symlink);
     let total: u64 = files.iter().filter_map(|f| std::fs::metadata(dir.join(f)).ok()).map(|m| m.len()).sum();
     if total > MAX_VENDOR_BYTES {
         return Err(format!("{} is {} MB, too large to vendor", dir.display(), total / 1_000_000));
@@ -909,7 +942,10 @@ pub(crate) fn vendor_tree(dir: &Path, dest: &str, out: &mut Vec<VendorFile>, war
         add.push(VendorFile { rel: format!("{dest}/{}", rel.to_string_lossy().replace('\\', "/")), bytes, executable: is_executable(&p) });
     }
     out.extend(add);
-    warnings.extend(links.iter().map(|l| format!("{} is a symlink; not vendored", dir.join(l).display())));
+    warnings.extend(links.iter().map(|l| {
+        let p = dir.join(l);
+        if trust_symlink { format!("{} is a symlink that can't be followed; not vendored", p.display()) } else { format!("{} is a symlink; not vendored", p.display()) }
+    }));
     Ok(())
 }
 
@@ -1404,6 +1440,14 @@ fn npm_list(profile: &HarnessProfile, kind: &str, list: &Value, out: &mut Vec<Na
 /// runtimes, and its decision models are always captured: they say what the stack *is*,
 /// wherever they're set.
 pub fn capture(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Option<&str>, user: &UserScope) -> Result<Capture> {
+    capture_as(profile, reg, ctx, project, user, None, crate::fsutil::trust_symlinks())
+}
+
+/// [`capture`], reading each skill a `pinned` lock already has the way it was pinned
+/// (`symlinks = "follow"` or not), so a re-capture to check it doesn't depend on whether
+/// `--trust-symlink` is passed this time. Skills the lock doesn't have go by `trust`.
+fn capture_as(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Option<&str>, user: &UserScope, pinned: Option<&Lockfile>, trust: bool) -> Result<Capture> {
+    let trust_default = trust;
     let src = Sources::new(profile, ctx);
     let root = profile.config_root(ctx);
     let users = UserFilter::new(user, &root, ctx);
@@ -1545,14 +1589,23 @@ pub fn capture(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Opt
                 skip("skills", 1);
                 continue;
             }
-            let (digest, unreadable) = tree_digest_checked(&sk);
+            let path = portable_path(&sk, Some(&root), ctx);
+            // `--trust-symlink` follows the links inside a skill; the lock says so for each
+            // skill that has any, and later checks read it that way whatever the flag is then
+            let trust = match pinned.and_then(|l| l.skill.iter().find(|p| p.name == name && p.path.as_deref() == Some(path.as_str()))) {
+                Some(locked) => locked.follows_symlinks(),
+                None => trust_default,
+            };
+            let follow = trust && has_interior_symlinks(&sk);
+            let (digest, unreadable) = tree_digest_checked(&sk, follow);
             warnings.extend(unreadable.into_iter().map(|u| format!("skill {name}: can't read {u}")));
             let mut s = Skill {
                 name: name.clone(),
                 digest: Some(digest),
-                scripts: Some(skill_scripts(&sk)),
+                scripts: Some(skill_scripts_with(&sk, follow)),
+                symlinks: follow.then(|| "follow".into()),
                 scope: Some(if project { "project" } else { "user" }.into()),
-                path: Some(portable_path(&sk, Some(&root), ctx)),
+                path: Some(path),
                 enabled: true,
                 ..Default::default()
             };
@@ -1864,12 +1917,13 @@ pub fn capture(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Opt
 }
 
 fn vendor_skill(dir: &Path, vroot: &str, name: &str, s: &mut Skill, vendor: &mut Vec<VendorFile>, warnings: &mut Vec<String>) {
+    let follow = s.follows_symlinks();
     // a plain name (capture checks), and one directory per skill: two skills of the same
     // name in different places get `-2`, `-3`, …
     let base = format!("{vroot}/skills/{name}");
     let taken = |d: &str| vendor.iter().any(|f| f.rel.starts_with(&format!("{d}/")));
     let dest = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|d| !taken(d)).unwrap_or(base);
-    match vendor_tree(dir, &dest, vendor, warnings) {
+    match vendor_tree(dir, &dest, follow, vendor, warnings) {
         Ok(()) => s.vendored = Some(dest),
         Err(e) => warnings.push(format!("skill {name}: {e}")),
     }
@@ -2234,13 +2288,13 @@ pub fn check_pin_at(lock: &Lockfile, reg: &Registry, ctx: &Ctx, prefix: Option<&
     let user = UserScope::of(lock);
     // declared dependencies are compared by `deps::check`, which says how they differ
     let Some(prefix) = prefix else {
-        let mut cap = capture(profile, reg, ctx, project, &user)?;
+        let mut cap = capture_as(profile, reg, ctx, project, &user, Some(lock), crate::fsutil::trust_symlinks())?;
         crate::deps::carry_from(lock, &mut cap);
         keep_app_version(profile, lock, &mut cap.lock);
         return Ok(diff_locks(lock, &cap.lock));
     };
     let target = crate::sync::target_ctx(profile, ctx, &crate::sync::SyncOptions { prefix: Some(prefix.to_path_buf()), ..Default::default() }).0;
-    let mut cap = capture(profile, reg, &target, project, &user)?;
+    let mut cap = capture_as(profile, reg, &target, project, &user, Some(lock), crate::fsutil::trust_symlinks())?;
     crate::deps::carry_from(lock, &mut cap);
     // a file outside the root normally (`~/.claude.json`) lives inside an isolated one:
     // the same file, so compare it under the lock's path
@@ -2519,7 +2573,7 @@ mod tests {
         assert_eq!(walk_files(&sk), [PathBuf::from("SKILL.md")]);
         let digest = tree_digest(&sk);
         let (mut out, mut warnings) = (Vec::new(), Vec::new());
-        vendor_tree(&sk, ".hlock/vendor/x/skills/s", &mut out, &mut warnings).unwrap();
+        vendor_tree(&sk, ".hlock/vendor/x/skills/s", false, &mut out, &mut warnings).unwrap();
         assert_eq!(out.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(), [".hlock/vendor/x/skills/s/SKILL.md"]);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         // the same tree without the links has the same digest
@@ -2556,6 +2610,84 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_skill_pinned_following_its_links_is_checked_the_same_way_without_the_flag() {
+        let base = scratch("trust-recorded");
+        let home = base.join("home");
+        let project = base.join("project");
+        let sk = home.join(".claude/skills/linked");
+        std::fs::create_dir_all(&sk).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(sk.join("SKILL.md"), "---\nname: linked\n---\n").unwrap();
+        std::fs::write(home.join("shared.md"), "shared").unwrap();
+        std::os::unix::fs::symlink(home.join("shared.md"), sk.join("shared.md")).unwrap();
+        let plain = home.join(".claude/skills/plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "---\nname: plain\n---\n").unwrap();
+
+        let ctx = Ctx { home: home.clone(), cwd: project.clone(), env: Default::default(), path: Vec::new() };
+        let reg = Registry::builtin();
+        let profile = reg.harness("claude-code").unwrap();
+        let user = UserScope::All;
+        let pinned = capture_as(profile, &reg, &ctx, None, &user, None, true).unwrap();
+        let linked = pinned.lock.skill.iter().find(|s| s.name == "linked").unwrap();
+        assert_eq!(linked.symlinks.as_deref(), Some("follow"));
+        assert_eq!(linked.digest.as_deref(), Some(tree_digest_with(&sk, true).as_str()));
+        assert!(pinned.vendor.iter().any(|f| f.rel.ends_with("/shared.md")), "the linked file is vendored");
+        // a skill with no links inside isn't marked: its lock entry is what it always was
+        let plain_entry = pinned.lock.skill.iter().find(|s| s.name == "plain").unwrap();
+        assert_eq!(plain_entry.symlinks, None);
+        assert_eq!(plain_entry.digest.as_deref(), Some(tree_digest(&plain).as_str()));
+
+        // re-captured to check it, without --trust-symlink: read as the lock says, no drift
+        let again = capture_as(profile, &reg, &ctx, None, &user, Some(&pinned.lock), false).unwrap();
+        let linked_again = again.lock.skill.iter().find(|s| s.name == "linked").unwrap();
+        assert_eq!(linked_again.digest, linked.digest);
+        assert_eq!(linked_again.symlinks.as_deref(), Some("follow"));
+        assert_eq!(skill_digest(&sk, linked), linked.digest.clone().unwrap());
+        // and a lock pinned without the flag stays strict when it's passed later
+        let strict = capture_as(profile, &reg, &ctx, None, &user, None, false).unwrap();
+        let checked = capture_as(profile, &reg, &ctx, None, &user, Some(&strict.lock), true).unwrap();
+        let (a, b) = (strict.lock.skill.iter().find(|s| s.name == "linked").unwrap(), checked.lock.skill.iter().find(|s| s.name == "linked").unwrap());
+        assert_eq!((a.digest.clone(), a.symlinks.clone()), (b.digest.clone(), b.symlinks.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_scripts_link_lists_its_scripts() {
+        let base = scratch("scripts-link");
+        let sk = base.join("skill");
+        std::fs::create_dir_all(sk.join("tools")).unwrap();
+        std::fs::write(sk.join("SKILL.md"), "---\nname: s\n---\n").unwrap();
+        std::fs::write(sk.join("tools/run.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(sk.join("tools"), sk.join("scripts")).unwrap();
+        assert!(skill_scripts(&sk).is_empty());
+        // what a trusted copy brings along is what the lock lists (and the gate sees)
+        assert_eq!(skill_scripts_with(&sk, true), ["run.sh"]);
+        let s = Skill { symlinks: Some("follow".into()), ..Default::default() };
+        assert_eq!(locked_skill_scripts(&sk, &s), ["run.sh"]);
+        let dest = base.join("copy");
+        crate::fsutil::copy_tree_root_with(&sk, &dest, true).unwrap();
+        assert!(dest.join("scripts/run.sh").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cant_be_followed_is_still_reported() {
+        let base = scratch("dangling-trusted");
+        let sk = base.join("skill");
+        std::fs::create_dir_all(&sk).unwrap();
+        std::fs::write(sk.join("SKILL.md"), "---\nname: s\n---\n").unwrap();
+        std::os::unix::fs::symlink(base.join("missing.md"), sk.join("ref.md")).unwrap();
+        let (files, links) = walk_with(&sk, true);
+        assert_eq!(files, [PathBuf::from("SKILL.md")]);
+        assert_eq!(links, [PathBuf::from("ref.md")]);
+        let (mut out, mut warnings) = (Vec::new(), Vec::new());
+        vendor_tree(&sk, "v", true, &mut out, &mut warnings).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("ref.md") && w.contains("can't be followed")), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn project_symlink_to_outside_skill_is_vendored_not_first_party() {
         let base = scratch("cross-scope-link");
         let home = base.join("home");
@@ -2587,11 +2719,11 @@ mod tests {
         if std::fs::read(d.join("a")).is_ok() {
             return; // running as root: everything is readable
         }
-        let (digest, unreadable) = tree_digest_checked(&d);
+        let (digest, unreadable) = tree_digest_checked(&d, false);
         assert_ne!(digest, empty);
         assert_eq!(unreadable.len(), 1);
         let (mut out, mut warnings) = (Vec::new(), Vec::new());
-        assert!(vendor_tree(&d, "v", &mut out, &mut warnings).unwrap_err().contains("can't read"));
+        assert!(vendor_tree(&d, "v", false, &mut out, &mut warnings).unwrap_err().contains("can't read"));
         assert!(out.is_empty());
         std::fs::set_permissions(d.join("a"), std::fs::Permissions::from_mode(0o644)).unwrap();
     }

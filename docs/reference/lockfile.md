@@ -219,7 +219,9 @@ no evidence. `[provenance] scopes` says what it captured: `["project"]` by defau
 `hlock check` re-captures the same selection. A pinned lock without `scopes` was written before scopes existed and
 captured both. Its `[[llm]]` entries may carry `endpoint` and `runtime`; `[[tool]]` entries for
 MCP servers carry `transport`, `command`, `args`, `url`, `env`, `headers`, `scope` and
-`enabled`; `[[skill]]` entries carry `scope`, `path` and `vendored`. It adds:
+`enabled`; `[[skill]]` entries carry `scope`, `path` and `vendored`, and `symlinks = "follow"`
+when the skill was pinned with `--trust-symlink` and has symlinks inside it (its `digest`,
+`scripts` and vendored copy include what they point to). It adds:
 
 | Section | Contents |
 |---|---|

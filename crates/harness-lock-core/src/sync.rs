@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::capture::{host_port, locate_model, read_config, render_config, tree_digest};
+use crate::capture::{host_port, locate_model, read_config, render_config, skill_digest};
 use crate::error::{Error, Result};
 use crate::fsutil;
 use crate::lockfile::{Lockfile, Native, Runtime};
@@ -539,14 +539,28 @@ fn vendored_path(lock_dir: &Path, rel: &str) -> Option<PathBuf> {
 /// Whether `p` is strictly under one of `dirs` (never one of them itself). Checks `p`'s
 /// resolved parent rather than following a symlink at `p` itself, so a symlinked skill
 /// directory (e.g. `~/.claude/skills/foo -> ~/.agents/skills/foo`) is allowed while
-/// traversal and symlinked parent directories escaping `dirs` are still rejected.
+/// traversal and symlinked parent directories escaping `dirs` are still rejected. A
+/// symlink at `p` must lead to a skill (a directory with a `SKILL.md`), or nowhere (a
+/// dangling link, which sync replaces): a link to `/etc` or another project isn't one.
 fn under_any(p: &Path, dirs: &[PathBuf]) -> bool {
     let norm = fsutil::normalize(&fsutil::absolute(p));
     let Some(parent) = norm.parent().filter(|_| norm.file_name().is_some()) else {
         return false;
     };
     let parent_real = fsutil::resolve(parent);
-    dirs.iter().any(|dir| parent_real.starts_with(fsutil::resolve(dir)))
+    if !dirs.iter().any(|dir| parent_real.starts_with(fsutil::resolve(dir))) {
+        return false;
+    }
+    let is_link = std::fs::symlink_metadata(&norm).is_ok_and(|m| m.file_type().is_symlink());
+    !is_link || links_to_skill_or_nothing(&norm)
+}
+
+/// Whether the symlink `link` leads to a skill directory, or to nothing at all.
+fn links_to_skill_or_nothing(link: &Path) -> bool {
+    match std::fs::metadata(link) {
+        Ok(m) => m.is_dir() && std::fs::metadata(link.join("SKILL.md")).is_ok_and(|m| m.is_file()),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// A skill's `git+<url>@<commit>#path=<subpath>` source, split.
@@ -982,7 +996,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
             continue;
         }
         locked_skill_dirs.insert(dest.clone());
-        let ok = dest.join("SKILL.md").is_file() && Some(tree_digest(&dest)) == s.digest;
+        let ok = dest.join("SKILL.md").is_file() && Some(skill_digest(&dest, s)) == s.digest;
         let shown = pretty(&dest, ctx);
         let mut step = Step { id: format!("skill:{}", s.name), kind: "skill".into(), title: format!("{} → {shown}", s.name), ..Default::default() };
         if ok {
@@ -1212,7 +1226,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
             }
             match crate::deps::skill_dest(op, scope, &s.name, &ot) {
                 Ok((dest, _)) => {
-                    let ok = dest.join("SKILL.md").is_file() && Some(tree_digest(&dest)) == s.digest;
+                    let ok = dest.join("SKILL.md").is_file() && Some(skill_digest(&dest, s)) == s.digest;
                     let mut step = Step { id: format!("also:{}:skill:{}", op.id, s.name), kind: "skill".into(), title: format!("{tag}{} → {}", s.name, pretty(&dest, ctx)), ..Default::default() };
                     if ok {
                         step.reason = "matches the lock".into();
@@ -1949,8 +1963,9 @@ fn backup(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(bak))
 }
 
-/// Copy a directory tree using [`fsutil::copy_tree_root`] so interior symlinks follow
-/// the active `--trust-symlink` setting consistently with digest and scan checks.
+/// Copy a directory tree with [`fsutil::copy_tree_root`]: what sync copies is a vendored
+/// copy, a stored download or a fresh clone, so the symlinks inside it are never followed,
+/// whatever `--trust-symlink` says (a link in a cloned repo could point at `~/.ssh`).
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     fsutil::copy_tree_root(from, to).map(|_| ())
 }
@@ -2352,7 +2367,7 @@ exec "$@"
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::parse_config;
+    use crate::capture::{parse_config, tree_digest};
 
     #[test]
     fn plan_commands_target_the_same_place() {
@@ -2541,6 +2556,70 @@ mod tests {
         let evil_step = step(&plan, "skill:evil");
         assert_eq!(evil_step.status, "manual", "{evil_step:?}");
         assert!(evil_step.reason.contains("outside Claude Code's skill directories"), "{evil_step:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_path_linking_to_something_other_than_a_skill_is_refused() {
+        let (_dir, ctx) = sandbox("symlink-elsewhere");
+        let elsewhere = ctx.home.join("projects/other");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("README.md"), "not a skill").unwrap();
+        let claude_skills = ctx.home.join(".claude/skills");
+        std::fs::create_dir_all(&claude_skills).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, claude_skills.join("foo")).unwrap();
+        let lock = Lockfile {
+            harness: Harness { name: "claude-code".into(), ..Default::default() },
+            skill: vec![Skill { name: "foo".into(), origin: "local".into(), path: Some("{root}/skills/foo".into()), digest: Some(tree_digest(&elsewhere)), enabled: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let opts = SyncOptions { in_place: true, exact: true, ..Default::default() };
+        let plan = super::plan(&lock, &ctx.cwd.join("harness.lock"), &Registry::builtin(), &ctx, &opts).unwrap();
+        let st = step(&plan, "skill:foo");
+        assert_eq!(st.status, "manual", "{st:?}");
+        assert!(st.reason.contains("outside Claude Code's skill directories"), "{st:?}");
+        assert!(elsewhere.join("README.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_pinned_following_its_links_matches_without_the_flag() {
+        let (_dir, ctx) = sandbox("symlink-follow-recorded");
+        let shared = ctx.home.join(".agents/skills/shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: shared\n---\n").unwrap();
+        std::fs::write(ctx.home.join("common.md"), "common").unwrap();
+        std::os::unix::fs::symlink(ctx.home.join("common.md"), shared.join("common.md")).unwrap();
+        let claude_skills = ctx.home.join(".claude/skills");
+        std::fs::create_dir_all(&claude_skills).unwrap();
+        std::os::unix::fs::symlink(&shared, claude_skills.join("shared")).unwrap();
+        let lock = Lockfile {
+            harness: Harness { name: "claude-code".into(), ..Default::default() },
+            skill: vec![Skill { name: "shared".into(), origin: "local".into(), path: Some("{root}/skills/shared".into()), digest: Some(crate::capture::tree_digest_with(&shared, true)), symlinks: Some("follow".into()), enabled: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let opts = SyncOptions { in_place: true, exact: true, ..Default::default() };
+        let plan = super::plan(&lock, &ctx.cwd.join("harness.lock"), &Registry::builtin(), &ctx, &opts).unwrap();
+        assert_eq!(step(&plan, "skill:shared").status, "satisfied");
+        assert!(!plan.steps.iter().any(|st| st.id == "skill-extra:shared"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_never_follows_links_inside_what_it_copies() {
+        let base = std::env::temp_dir().join(format!("hlock-sync-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("clone/skill")).unwrap();
+        std::fs::write(base.join("clone/skill/SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(base.join("ssh")).unwrap();
+        std::fs::write(base.join("ssh/id_rsa"), "private").unwrap();
+        std::os::unix::fs::symlink(base.join("ssh"), base.join("clone/skill/secrets")).unwrap();
+        // fetched content is never read through its links (copy_tree doesn't consult
+        // --trust-symlink at all)
+        copy_tree(&base.join("clone/skill"), &base.join("dest")).unwrap();
+        assert!(base.join("dest/SKILL.md").is_file());
+        assert!(!base.join("dest/secrets").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

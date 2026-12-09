@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::capture::{live_mcp_servers, read_config, render_config, tree_digest};
+use crate::capture::{live_mcp_servers, read_config, render_config, skill_digest};
 use crate::error::{Error, Result};
 use crate::fsutil;
 use crate::lockfile::{Lockfile, Tool};
@@ -372,10 +372,11 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
                 continue;
             }
             let dest = dir.join(&s.name);
-            if dest.join("SKILL.md").is_file() && Some(tree_digest(&dest)) == s.digest {
+            if dest.join("SKILL.md").is_file() && Some(skill_digest(&dest, s)) == s.digest {
                 continue;
             }
-            replace_dir(&src, &dest, !is_vendored)?;
+            // a vendored copy is copied as it is; an installed one is read as it was pinned
+            replace_dir(&src, &dest, !is_vendored, !is_vendored && s.follows_symlinks())?;
             copied += 1;
         }
         if copied > 0 {
@@ -430,12 +431,13 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
 
 /// Replace the directory `dest` with a copy of `src`: copy into a temporary sibling
 /// first, so a failed copy leaves the old one in place. `follow_root` is true for
-/// installed/local skill paths and false for untrusted vendored directories.
-fn replace_dir(src: &Path, dest: &Path, follow_root: bool) -> Result<()> {
+/// installed/local skill paths and false for untrusted vendored directories;
+/// `follow_links` follows the symlinks inside `src` too (a skill pinned with them).
+fn replace_dir(src: &Path, dest: &Path, follow_root: bool, follow_links: bool) -> Result<()> {
     let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dest.with_file_name(format!(".{name}.hlock-new-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let copied = if follow_root { fsutil::copy_tree_root(src, &tmp) } else { fsutil::copy_tree(src, &tmp) };
+    let copied = if follow_root { fsutil::copy_tree_root_with(src, &tmp, follow_links) } else { fsutil::copy_tree(src, &tmp) };
     if let Err(e) = copied {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
@@ -492,8 +494,8 @@ fn stand_in_project(lock: &Lockfile, plan: &sync::Plan, from: &Path, to: &Path, 
             continue;
         }
         let src = from.join(path);
-        if src.is_dir() && Some(crate::capture::tree_digest(&src)) == s.digest {
-            crate::fsutil::copy_tree_root(&src, &to.join(path))?;
+        if src.is_dir() && Some(skill_digest(&src, s)) == s.digest {
+            crate::fsutil::copy_tree_root_with(&src, &to.join(path), s.follows_symlinks())?;
             prep.done.push(format!("Copy skill {} → {path}", s.name));
         } else {
             prep.notes.push(format!("left out skill {}: {path} changed in the project since it was locked", s.name));
@@ -902,11 +904,11 @@ mod tests {
         let d = tmp("replace");
         std::fs::create_dir_all(d.join("dest")).unwrap();
         std::fs::write(d.join("dest/SKILL.md"), "old").unwrap();
-        assert!(replace_dir(&d.join("missing"), &d.join("dest"), true).is_err());
+        assert!(replace_dir(&d.join("missing"), &d.join("dest"), true, false).is_err());
         assert_eq!(std::fs::read_to_string(d.join("dest/SKILL.md")).unwrap(), "old");
         std::fs::create_dir_all(d.join("src")).unwrap();
         std::fs::write(d.join("src/SKILL.md"), "new").unwrap();
-        replace_dir(&d.join("src"), &d.join("dest"), true).unwrap();
+        replace_dir(&d.join("src"), &d.join("dest"), true, false).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("dest/SKILL.md")).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp dir left
         let _ = std::fs::remove_dir_all(&d);
@@ -919,10 +921,10 @@ mod tests {
         std::fs::create_dir_all(base.join("target")).unwrap();
         std::fs::write(base.join("target/SKILL.md"), "shared").unwrap();
         std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
-        replace_dir(&base.join("link"), &base.join("dest"), true).unwrap();
+        replace_dir(&base.join("link"), &base.join("dest"), true, false).unwrap();
         assert_eq!(std::fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "shared");
         // vendored symlinks (follow_root = false) must not be followed
-        assert!(replace_dir(&base.join("link"), &base.join("dest-strict"), false).is_err());
+        assert!(replace_dir(&base.join("link"), &base.join("dest-strict"), false, false).is_err());
         assert!(!base.join("dest-strict").exists());
         let _ = std::fs::remove_dir_all(&base);
     }

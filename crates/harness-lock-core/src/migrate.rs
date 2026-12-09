@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::capture::{drop_nulls, render_config, tree_digest, VendorFile, VENDOR_DIR};
+use crate::capture::{drop_nulls, render_config, skill_digest, VendorFile, VENDOR_DIR};
 use crate::error::{Error, Result};
 use crate::launch::mcp_entry;
 use crate::lockfile::{ConfigFile, Evidence, Harness, Instructions, Lockfile, LLM, Tool};
@@ -158,13 +158,13 @@ pub(crate) fn carry_over(lock: &mut Lockfile, source: &Lockfile, src: Option<&Ha
             c.notes.push(format!("skill {}: no copy at {path} to move; sync it on {} first, or re-pin", s.name, source.harness.name));
             continue;
         }
-        if s.digest.as_ref().is_some_and(|d| *d != tree_digest(&from)) {
+        if s.digest.as_ref().is_some_and(|d| *d != skill_digest(&from, s)) {
             c.notes.push(format!("skill {}: {path} changed since it was pinned; re-pin to move it", s.name));
             continue;
         }
         let rel = format!("{vroot}/skills/{}/{}", if user_level(&dest) { "user" } else { "project" }, s.name);
         let mut warnings = Vec::new();
-        match crate::capture::vendor_tree(&from, &rel, &mut c.vendor, &mut warnings) {
+        match crate::capture::vendor_tree(&from, &rel, s.follows_symlinks(), &mut c.vendor, &mut warnings) {
             Ok(()) => s.vendored = Some(rel),
             Err(e) => c.notes.push(format!("skill {}: {e}", s.name)),
         }
@@ -720,6 +720,7 @@ pub fn migrate_to(source_path: &Path, out: &Path, reg: &Registry, ctx: &Ctx, opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::tree_digest;
     use crate::lockfile::{Decider, Skill, Tool, Wiring};
 
     #[test]

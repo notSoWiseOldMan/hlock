@@ -210,8 +210,20 @@ vendors nothing: project files are already in the repository, so the lock record
 digests.
 
 `pin` builds the new vendor directory beside the old one and swaps it in, so a pin that
-fails leaves the previous files as they were. Symlinks inside a skill aren't followed: they
-aren't vendored or digested, and `pin` warns about each one. A file it can't read fails that
+fails leaves the previous files as they were. A skill directory that is itself a symlink
+(`~/.claude/skills/foo -> ~/.agents/skills/foo`, to share one skill between harnesses) is
+read through the link. Symlinks inside a skill aren't followed: they aren't vendored or
+digested, and `pin` warns about each one.
+
+Pass `--trust-symlink` (or set `HLOCK_TRUST_SYMLINK=1`) to follow them: the files they
+point to are digested and vendored as if they were in the skill, and any scripts under them
+are listed and gated like the skill's own. A skill with symlinks inside it is then marked
+`symlinks = "follow"` in the lock, and `check`, `sync`, `launch`, `audit` and `trust` read
+that skill the same way whether or not you pass the flag again. A link that can't be
+followed (its target is missing) is still left out with a warning. Content hlock fetches,
+from a git source or a registry, is never read through its symlinks, flag or not.
+
+A file it can't read fails that
 skill's vendoring, with a warning, rather than being copied as an empty file. A skill whose
 `name:` isn't a plain directory name (it has a `/` or `..`) is locked under its directory's
 name. Two vendored files with the same name (two `AGENTS.md`) get `AGENTS.md` and
