@@ -1949,9 +1949,10 @@ fn backup(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(bak))
 }
 
-/// Copy a directory tree without following symlinks ([`fsutil::copy_tree`]).
+/// Copy a directory tree using [`fsutil::copy_tree_root`] so interior symlinks follow
+/// the active `--trust-symlink` setting consistently with digest and scan checks.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    fsutil::copy_tree(from, to).map(|_| ())
+    fsutil::copy_tree_root(from, to).map(|_| ())
 }
 
 /// The most of an instruction file hlock copies.

@@ -338,9 +338,13 @@ pub fn text_files(root: &Path) -> Vec<PathBuf> {
 /// Hidden characters in a file or every file under a directory. Files are named by
 /// `label` joined with their path under `root` (`label` itself for a file).
 pub fn scan_path(root: &Path, label: &str) -> Vec<Finding> {
+    scan_path_with(root, label, crate::fsutil::trust_symlinks())
+}
+
+fn scan_path_with(root: &Path, label: &str, trust_symlink: bool) -> Vec<Finding> {
     let mut out = Vec::new();
     let is_file = root.is_file();
-    for f in files(root) {
+    for f in files_with(root, trust_symlink) {
         let name = if is_file {
             label.to_string()
         } else {
@@ -355,7 +359,7 @@ pub fn scan_path(root: &Path, label: &str) -> Vec<Finding> {
             out.push(Finding { file: name, line: 0, column: 0, codepoint: String::new(), severity: Severity::Critical, category: "unscanned".into(), description: format!("larger than {} MB, too large to scan", MAX_SCAN >> 20) });
             continue;
         }
-        let Ok(bytes) = crate::fsutil::read_regular(&f, MAX_SCAN) else { continue };
+        let Ok(bytes) = crate::fsutil::read_skill_file(&f, MAX_SCAN, trust_symlink) else { continue };
         let found = scan_bytes(&bytes, &name);
         // a config file's escapes (`\u202e`) become characters when it's read
         let parsed: Option<serde_json::Value> = match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) {
@@ -437,7 +441,7 @@ pub fn strip(text: &str) -> String {
 pub fn strip_path(root: &Path) -> crate::error::Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
     for f in files(root) {
-        let Ok(bytes) = crate::fsutil::read_regular(&f, MAX_SCAN) else { continue };
+        let Ok(bytes) = crate::fsutil::read_skill_file(&f, MAX_SCAN, crate::fsutil::trust_symlinks()) else { continue };
         if bytes.contains(&0) {
             continue;
         }
@@ -537,8 +541,9 @@ mod tests {
         let findings = scan_path(&base.join("link"), "skill");
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "skill/SKILL.md");
-        let trusted = files_with(&base.join("link"), true);
-        assert_eq!(trusted.len(), 2);
+        let trusted_findings = scan_path_with(&base.join("link"), "skill", true);
+        assert_eq!(trusted_findings.len(), 2, "trusted symlinked file must be scanned for hidden chars");
+        assert!(trusted_findings.iter().any(|finding| finding.file == "skill/leak.md" && finding.codepoint == "U+202E"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

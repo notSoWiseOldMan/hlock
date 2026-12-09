@@ -290,3 +290,9 @@ def test_pin_trust_symlink_follows_interior_skill_symlinks(home):
     assert reset_res.exit_code == 0, reset_res.output
     reset_lock = json.loads(invoke("show", "--json").output)
     assert not (Path(reset_lock["skill"][0]["vendored"]) / "shared.md").exists()
+
+    # HLOCK_TRUST_SYMLINK=1 also enables interior symlink following
+    env_res = CliRunner().invoke(main, ["pin", "--user", "--harness", "claude"], env={"HLOCK_TRUST_SYMLINK": "1"})
+    assert env_res.exit_code == 0, env_res.output
+    env_lock = json.loads(invoke("show", "--json").output)
+    assert (Path(env_lock["skill"][0]["vendored"]) / "shared.md").read_text() == "shared notes\n"

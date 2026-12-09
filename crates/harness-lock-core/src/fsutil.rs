@@ -187,8 +187,15 @@ fn copy_tree_entries(
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let child_path = entry.path();
-            let Ok(child_meta) = meta_fn(&child_path) else {
-                continue;
+            let child_meta = match meta_fn(&child_path) {
+                Ok(child_meta) => child_meta,
+                Err(io_err) if trust_symlink && io_err.kind() == std::io::ErrorKind::NotFound => {
+                    if fs::symlink_metadata(&child_path).is_ok_and(|link_meta| link_meta.file_type().is_symlink()) {
+                        continue;
+                    }
+                    return Err(io_err.into());
+                }
+                Err(io_err) => return Err(io_err.into()),
             };
             if child_meta.file_type().is_symlink() {
                 continue;
@@ -267,6 +274,32 @@ pub fn read_regular(p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
 /// [`read_regular`] as (lossy) text.
 pub fn read_regular_text(p: &Path, max: usize) -> std::io::Result<String> {
     read_regular(p, max).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Read up to `max` bytes of a file inside a skill directory, using `skill_metadata_fn`
+/// so symlinks are refused by default and followed when `trust_symlink` is enabled.
+/// FIFOs, sockets, and devices are always refused.
+pub fn read_skill_file(path: &Path, max: usize, trust_symlink: bool) -> std::io::Result<Vec<u8>> {
+    let meta = skill_metadata_fn(trust_symlink)(path)?;
+    if !meta.is_file() {
+        let what = if meta.file_type().is_symlink() { "a symlink" } else { "not a regular file" };
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is {what}", path.display())));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        let flags = if trust_symlink { libc::O_NONBLOCK } else { libc::O_NOFOLLOW | libc::O_NONBLOCK };
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, flags);
+    }
+    let mut buf = Vec::new();
+    opts.open(path)?.take(max as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// [`read_skill_file`] as (lossy) text.
+pub fn read_skill_text(path: &Path, max: usize, trust_symlink: bool) -> std::io::Result<String> {
+    read_skill_file(path, max, trust_symlink).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn temp_beside(path: &Path) -> PathBuf {
