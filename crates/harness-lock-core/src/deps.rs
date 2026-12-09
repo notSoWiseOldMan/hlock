@@ -857,9 +857,10 @@ pub fn trees_dir(project: &Path) -> PathBuf {
 }
 
 /// The digest of a dependency's content: a tree digest for a directory, `sha256` of the
-/// bytes for a file.
+/// bytes for a file. Follows a symlink at `p` itself (OS resolution at the top level),
+/// while `tree_digest` still skips symlinks inside the directory.
 pub fn content_digest(p: &Path) -> Result<String> {
-    let meta = std::fs::symlink_metadata(p).map_err(|e| crate::error::io_at(p, e))?;
+    let meta = std::fs::metadata(p).map_err(|e| crate::error::io_at(p, e))?;
     if meta.is_dir() {
         Ok(crate::capture::tree_digest(p))
     } else if meta.is_file() {
@@ -894,14 +895,14 @@ pub fn store(project: &Path, from: &Path) -> Result<(String, PathBuf)> {
     std::fs::create_dir_all(&root).map_err(|e| crate::error::io_at(&root, e))?;
     let staged = root.join(format!(".{hex}.hlock-new-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staged);
-    let is_file = std::fs::symlink_metadata(from).is_ok_and(|m| m.is_file());
+    let is_file = std::fs::metadata(from).is_ok_and(|m| m.is_file());
     let copied = (|| -> Result<()> {
         if is_file {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-            crate::fsutil::copy_tree(from, &staged.join(&name))?;
+            crate::fsutil::copy_tree_root(from, &staged.join(&name))?;
             std::fs::write(staged.join(".hlock-file"), &name)?;
         } else {
-            crate::fsutil::copy_tree(from, &staged)?;
+            crate::fsutil::copy_tree_root(from, &staged)?;
         }
         Ok(())
     })();
@@ -1579,15 +1580,37 @@ pub fn set_aside(path: &Path, project: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
     }
     if std::fs::rename(path, &dest).is_err() {
-        // another filesystem: copy, then remove
+        // another filesystem: copy, then remove. A symlink is moved as a symlink: its
+        // target may be missing, or large, and isn't what's being set aside
+        let meta = std::fs::symlink_metadata(path).map_err(|e| crate::error::io_at(path, e))?;
+        if meta.file_type().is_symlink() {
+            move_symlink(path, &dest)?;
+            return Ok(dest);
+        }
+        let is_real_dir = meta.is_dir();
         crate::fsutil::copy_tree(path, &dest)?;
-        if path.is_dir() {
+        if is_real_dir {
             std::fs::remove_dir_all(path).map_err(|e| crate::error::io_at(path, e))?;
         } else {
             std::fs::remove_file(path).map_err(|e| crate::error::io_at(path, e))?;
         }
     }
     Ok(dest)
+}
+
+/// Move the symlink `link` to `dest` across filesystems: recreate it there, then remove it.
+fn move_symlink(link: &Path, dest: &Path) -> Result<()> {
+    let target = std::fs::read_link(link).map_err(|e| crate::error::io_at(link, e))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, dest).map_err(|e| crate::error::io_at(dest, e))?;
+    #[cfg(windows)]
+    {
+        // a directory link stays one, even when its target is gone
+        let dir = std::fs::metadata(link).map(|m| m.is_dir()).unwrap_or(true);
+        let made = if dir { std::os::windows::fs::symlink_dir(&target, dest) } else { std::os::windows::fs::symlink_file(&target, dest) };
+        made.map_err(|e| crate::error::io_at(dest, e))?;
+    }
+    std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link)).map_err(|e| crate::error::io_at(link, e))
 }
 
 /// Copy `content` to `dest` (a directory or a file). What's there already is replaced only
@@ -1607,7 +1630,7 @@ fn place_content(content: &Path, dest: &Path, digest: Option<&str>, env: &Env, w
         set_aside(dest, &env.project)?;
     }
     if content.is_dir() {
-        crate::fsutil::copy_tree(content, dest)?;
+        crate::fsutil::copy_tree_root(content, dest)?;
     } else {
         let bytes = std::fs::read(content).map_err(|e| crate::error::io_at(content, e))?;
         crate::fsutil::write_atomic(dest, bytes)?;
@@ -1643,7 +1666,7 @@ pub fn install(r: &mut Resolved, env: &Env) -> Result<Installed> {
                 if std::fs::symlink_metadata(&vdest).is_ok() {
                     set_aside(&vdest, &env.project)?;
                 }
-                crate::fsutil::copy_tree(&content, &vdest)?;
+                crate::fsutil::copy_tree_root(&content, &vdest)?;
                 s.vendored = Some(rel);
             }
             if place_content(&content, &dest, s.digest.as_deref(), env, &format!("skill {}", s.name))? {
@@ -1770,7 +1793,7 @@ pub fn installed_state(e: &Entry, env: &Env) -> (Option<PathBuf>, Option<String>
         Entry::Skill(s) => {
             let root = env.profile.config_root(ctx);
             let p = s.path.as_deref().map(|p| ctx.expand(p, Some(&root)));
-            let d = p.as_ref().filter(|p| p.join("SKILL.md").is_file()).map(|p| crate::capture::tree_digest(p));
+            let d = p.as_ref().filter(|p| p.join("SKILL.md").is_file()).map(|p| crate::capture::skill_digest(p, s));
             (p, d)
         }
         Entry::Instructions(i) => {
@@ -3425,5 +3448,49 @@ mod tests {
         let tags: Vec<String> = ["1.3.0", "v1.2.0"].map(String::from).to_vec();
         assert_eq!(tag_versions(&tags, "sql").iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["v1.2.0"]);
         assert_eq!(lenient_version("2025.1.1").unwrap().major, 2025);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_moved_as_a_symlink() {
+        let base = std::env::temp_dir().join(format!("hlock-move-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // dangling: there's nothing to copy, and the link is still moved
+        std::os::unix::fs::symlink(base.join("gone"), base.join("link")).unwrap();
+        move_symlink(&base.join("link"), &base.join("moved")).unwrap();
+        assert!(std::fs::symlink_metadata(base.join("link")).is_err());
+        assert_eq!(std::fs::read_link(base.join("moved")).unwrap(), base.join("gone"));
+        // live: the target stays where it is, untouched
+        std::fs::create_dir_all(base.join("big")).unwrap();
+        std::fs::write(base.join("big/f"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("big"), base.join("link2")).unwrap();
+        move_symlink(&base.join("link2"), &base.join("moved2")).unwrap();
+        assert!(std::fs::symlink_metadata(base.join("moved2")).unwrap().file_type().is_symlink());
+        assert!(base.join("big/f").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_digest_and_store_follow_top_level_symlink() {
+        let base = std::env::temp_dir().join(format!("hlock-deps-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("agents/skills/review");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "---\nname: review\n---\n").unwrap();
+        let link = base.join("claude/skills/review");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let expected = crate::capture::tree_digest(&target);
+        assert_eq!(content_digest(&link).unwrap(), expected);
+
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (stored_digest, stored_path) = store(&project, &link).unwrap();
+        assert_eq!(stored_digest, expected);
+        assert!(stored_path.join("SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

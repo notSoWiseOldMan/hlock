@@ -217,12 +217,32 @@ pub fn write_seed(base: Option<&Lockfile>, profile: Option<&crate::profiles::Har
     }
     for s in base.map(|l| l.skill.as_slice()).unwrap_or_default().iter().filter(|s| s.enabled) {
         let source = s.source.as_deref().and_then(|p| p.strip_prefix("./"));
-        let Some(dir) = located(lock_dir, s.vendored.as_deref(), &[s.path.as_deref(), source]).filter(|d| d.join("SKILL.md").is_file()) else { continue };
+        let vendored_dir = s
+            .vendored
+            .as_deref()
+            .filter(|v| crate::fsutil::safe_rel(v))
+            .map(|v| lock_dir.join(v))
+            .filter(|p| crate::fsutil::within(lock_dir, p) && std::fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir()) && p.join("SKILL.md").is_file());
+        let is_vendored = vendored_dir.is_some();
+        let Some(dir) = vendored_dir.or_else(|| {
+            [s.path.as_deref(), source]
+                .into_iter()
+                .flatten()
+                .filter(|p| plain_path(p))
+                .map(|p| lock_dir.join(p))
+                .find(|d| d.join("SKILL.md").is_file())
+        }) else {
+            continue;
+        };
         if !crate::fsutil::plain_name(&s.name) {
             continue;
         }
         let id = format!("skills/{}", s.name);
-        crate::fsutil::copy_tree(&dir, &dest.join(&id))?;
+        if is_vendored {
+            crate::fsutil::copy_tree(&dir, &dest.join(&id))?;
+        } else {
+            crate::fsutil::copy_tree_root_with(&dir, &dest.join(&id), s.follows_symlinks())?;
+        }
         let why = if !can("skill") {
             Some("not in [tune] edit".to_string())
         } else if s.dep.declared {
@@ -982,6 +1002,41 @@ mod tests {
         assert!(lf.subagent[0].vendored.as_deref().unwrap().ends_with("/subagents/reviewer.md"));
         let (tl, _) = trial_lock(None, &cand, &spec).unwrap();
         assert_eq!(tl.subagent[0].vendored.as_deref(), Some("cand/subagents/reviewer.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_seed_skips_vendored_skill_symlink_but_copies_local_skill_symlink() {
+        let base = tmp("seed-symlinks");
+        let outside = base.join("outside-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "---\nname: leak\n---\nsecret\n").unwrap();
+
+        let project = base.join("project");
+        let shared = project.join(".agents/skills/local");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: local\n---\nok\n").unwrap();
+        std::fs::create_dir_all(project.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(&shared, project.join(".claude/skills/local")).unwrap();
+
+        std::fs::create_dir_all(project.join(".hlock/vendor/skills")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".hlock/vendor/skills/leak")).unwrap();
+
+        let lock = Lockfile {
+            skill: vec![
+                crate::lockfile::Skill { name: "leak".into(), vendored: Some(".hlock/vendor/skills/leak".into()), enabled: true, ..Default::default() },
+                crate::lockfile::Skill { name: "local".into(), path: Some(".claude/skills/local".into()), enabled: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let seed_dir = base.join("seed");
+        let edit = vec!["skill".to_string()];
+        let spec = write_seed(Some(&lock), None, &project, "claude-code", "CLAUDE.md", &edit, &seed_dir).unwrap();
+        assert!(!spec.components.iter().any(|comp| comp.name == "leak"), "vendored skill symlink must not be copied into seed");
+        assert!(!seed_dir.join("skills/leak").exists());
+        assert!(spec.components.iter().any(|comp| comp.name == "local"));
+        assert_eq!(std::fs::read_to_string(seed_dir.join("skills/local/SKILL.md")).unwrap(), "---\nname: local\n---\nok\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

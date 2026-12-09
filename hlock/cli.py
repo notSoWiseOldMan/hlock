@@ -65,6 +65,7 @@ from hlock import (
     secret_delete,
     secret_set,
     secret_status,
+    set_trust_symlinks,
     sync_dockerfile,
     sync_ignore_env,
     sync_plan,
@@ -541,11 +542,12 @@ def _print_lock(lf, title: str | None = None) -> None:
 
 
 _GLOBAL_OPTS = ("-m", "--manifest", "--lock")
+_GLOBAL_FLAGS = ("--trust-symlink",)
 _PASSTHROUGH = ("launch",)  # arguments after these commands belong to the harness
 
 
 def _hoist_global_options(args: list[str]) -> list[str]:
-    """Let `-m/--manifest` and `--lock` appear after the subcommand too
+    """Let `-m/--manifest`, `--lock`, and `--trust-symlink` appear after the subcommand too
     (`hlock resolve -m agent/harness.toml`) by moving them in front of it."""
     sub = next((i for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] not in _GLOBAL_OPTS)), None)
     if sub is None or args[sub] in _PASSTHROUGH or args[sub:sub + 2] == ["meta", "launch"]:
@@ -556,6 +558,10 @@ def _hoist_global_options(args: list[str]) -> list[str]:
         if a == "--":
             rest.extend(args[i:])
             break
+        if a in _GLOBAL_FLAGS:
+            front.append(a)
+            i += 1
+            continue
         if a in _GLOBAL_OPTS and i + 1 < len(args):
             front += [a, args[i + 1]]
             i += 2
@@ -579,7 +585,9 @@ class _Group(click.RichGroup):
               help="The harness.toml to use.  [dim]\\[default: the nearest one at or above this directory][/]")
 @click.option("--lock", "lock_path", envvar="HLOCK_LOCKFILE", default=None, metavar="PATH",
               help="The lockfile to use.  [dim]\\[default: harness.lock next to the manifest][/]")
-def main(manifest: str | None, lock_path: str | None) -> None:
+@click.option("--trust-symlink", "trust_symlink", envvar="HLOCK_TRUST_SYMLINK", is_flag=True, default=False,
+              help="Follow symlinks inside skill directories using OS resolution.")
+def main(manifest: str | None, lock_path: str | None, trust_symlink: bool) -> None:
     """[brand]hlock[/] · make your agent harness pinnable, portable, and tunable.
 
     Pin your harness, models, MCP servers, skills, and config in a
@@ -589,6 +597,7 @@ def main(manifest: str | None, lock_path: str | None) -> None:
     Get started: [cmd]hlock pin[/] → [cmd]hlock check[/] → [cmd]hlock sync[/]
     """
     _restore_meta_env()
+    set_trust_symlinks(trust_symlink)
     # the hooks `sync` writes for deciders run this hlock, however it was installed
     if "HLOCK_BIN" not in os.environ:
         found = shutil.which("hlock")

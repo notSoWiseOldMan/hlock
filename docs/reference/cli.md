@@ -55,10 +55,11 @@ Failures print a one-line error with a hint and exit `1`.
 |---|---|---|
 | `-m`, `--manifest PATH` | `HLOCK_MANIFEST` | The `harness.toml` to use |
 | `--lock PATH` | `HLOCK_LOCKFILE` | The lockfile to use, or the name of a [pulled](#pull) lock |
+| `--trust-symlink` | `HLOCK_TRUST_SYMLINK` | Follow symlinks inside your skill directories when pinning. A skill with any is recorded as `symlinks = "follow"`, and later commands read it that way. See [Vendoring](../guides/pin.md#vendoring) |
 | `-V`, `--version` | | Print the version |
 | `-h`, `--help` | | Show help |
 
-`-m` and `--lock` work before or after the command: `hlock -m agent/harness.toml resolve`
+`-m`, `--lock` and `--trust-symlink` work before or after the command: `hlock -m agent/harness.toml resolve`
 and `hlock resolve -m agent/harness.toml` are the same. The one exception is `launch`, where
 everything after the command goes to the harness, so put them first.
 

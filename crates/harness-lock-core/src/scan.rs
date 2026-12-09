@@ -270,26 +270,68 @@ pub fn scan_value(v: &serde_json::Value, file: &str) -> Vec<Finding> {
     out
 }
 
-/// Files under `root` (or `root` itself), sorted, not following symlinks and skipping `.git`.
+/// Files under `root` (or `root` itself), sorted, skipping `.git`. A symlink at `root` is
+/// followed; symlinks inside it follow the active `--trust-symlink` setting (skipped by
+/// default; resolved via OS `fs::metadata` with loop protection when trusted). Reading
+/// more is never less safe here: these are the files a scan reads.
 fn files(root: &Path) -> Vec<PathBuf> {
-    fn rec(d: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            if e.file_name() == ".git" || t.is_symlink() {
+    files_with(root, crate::fsutil::trust_symlinks(), true)
+}
+
+/// Files under `root` (or `root` itself), following a symlink at `root` and, when
+/// `trust_symlink`, the symlinks inside it.
+pub(crate) fn files_in(root: &Path, trust_symlink: bool) -> Vec<PathBuf> {
+    files_with(root, trust_symlink, true)
+}
+
+fn files_with(root: &Path, trust_symlink: bool, follow_root: bool) -> Vec<PathBuf> {
+    fn rec(
+        dir: &Path,
+        meta_fn: crate::fsutil::MetadataFn,
+        trust_symlink: bool,
+        active_dirs: &mut std::collections::BTreeSet<PathBuf>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            if entry.file_name() == ".git" {
                 continue;
             }
-            if t.is_dir() {
-                rec(&e.path(), out);
-            } else if t.is_file() {
-                out.push(e.path());
+            let entry_path = entry.path();
+            let Ok(meta) = meta_fn(&entry_path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if trust_symlink {
+                    let Ok(real_dir) = std::fs::canonicalize(&entry_path) else { continue };
+                    if !active_dirs.insert(real_dir.clone()) {
+                        continue;
+                    }
+                    rec(&entry_path, meta_fn, trust_symlink, active_dirs, out);
+                    active_dirs.remove(&real_dir);
+                } else {
+                    rec(&entry_path, meta_fn, trust_symlink, active_dirs, out);
+                }
+            } else if meta.is_file() {
+                out.push(entry_path);
             }
         }
     }
+    let meta_fn = crate::fsutil::skill_metadata_fn(trust_symlink);
+    let mut active_dirs = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    match std::fs::symlink_metadata(root) {
-        Ok(m) if m.is_file() => out.push(root.to_path_buf()),
-        Ok(m) if m.is_dir() => rec(root, &mut out),
+    let root_meta = if follow_root { std::fs::metadata(root) } else { std::fs::symlink_metadata(root) };
+    match root_meta {
+        Ok(meta) if meta.is_file() => out.push(root.to_path_buf()),
+        Ok(meta) if meta.is_dir() => {
+            if trust_symlink {
+                if let Ok(real_root) = std::fs::canonicalize(root) {
+                    active_dirs.insert(real_root);
+                }
+            }
+            rec(root, meta_fn, trust_symlink, &mut active_dirs, &mut out);
+        }
         _ => {}
     }
     out.sort();
@@ -304,9 +346,14 @@ pub fn text_files(root: &Path) -> Vec<PathBuf> {
 /// Hidden characters in a file or every file under a directory. Files are named by
 /// `label` joined with their path under `root` (`label` itself for a file).
 pub fn scan_path(root: &Path, label: &str) -> Vec<Finding> {
+    scan_path_with(root, label, crate::fsutil::trust_symlinks())
+}
+
+/// [`scan_path`], following the symlinks inside `root` when `trust_symlink`.
+pub fn scan_path_with(root: &Path, label: &str, trust_symlink: bool) -> Vec<Finding> {
     let mut out = Vec::new();
     let is_file = root.is_file();
-    for f in files(root) {
+    for f in files_with(root, trust_symlink, true) {
         let name = if is_file {
             label.to_string()
         } else {
@@ -321,7 +368,7 @@ pub fn scan_path(root: &Path, label: &str) -> Vec<Finding> {
             out.push(Finding { file: name, line: 0, column: 0, codepoint: String::new(), severity: Severity::Critical, category: "unscanned".into(), description: format!("larger than {} MB, too large to scan", MAX_SCAN >> 20) });
             continue;
         }
-        let Ok(bytes) = crate::fsutil::read_regular(&f, MAX_SCAN) else { continue };
+        let Ok(bytes) = crate::fsutil::read_skill_file(&f, MAX_SCAN, trust_symlink) else { continue };
         let found = scan_bytes(&bytes, &name);
         // a config file's escapes (`\u202e`) become characters when it's read
         let parsed: Option<serde_json::Value> = match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) {
@@ -399,10 +446,12 @@ pub fn strip(text: &str) -> String {
 }
 
 /// Strip the hidden characters from every text file under `root` (or `root` itself).
-/// Returns the files changed.
+/// Returns the files changed. It writes, so it never goes through a symlink, at `root` or
+/// inside it, whatever `--trust-symlink` says: a link could lead to a copy other harnesses
+/// share, or out of the project.
 pub fn strip_path(root: &Path) -> crate::error::Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
-    for f in files(root) {
+    for f in files_with(root, false, false) {
         let Ok(bytes) = crate::fsutil::read_regular(&f, MAX_SCAN) else { continue };
         if bytes.contains(&0) {
             continue;
@@ -488,5 +537,27 @@ mod tests {
         assert_eq!(strip_path(&d).unwrap().len(), 1);
         assert_eq!(std::fs::read_to_string(d.join("sub/a.md")).unwrap(), "xy");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_path_follows_top_level_symlink_but_skips_interior_symlinks() {
+        let base = std::env::temp_dir().join(format!("hlock-scan-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("target")).unwrap();
+        std::fs::write(base.join("target/SKILL.md"), "x\u{202E}y").unwrap();
+        std::fs::write(base.join("outside.md"), "z\u{202E}w").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.md"), base.join("target/leak.md")).unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        let findings = scan_path(&base.join("link"), "skill");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].file, "skill/SKILL.md");
+        // strip writes, so it never goes through the link at the root
+        assert!(strip_path(&base.join("link")).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(base.join("target/SKILL.md")).unwrap(), "x\u{202E}y");
+        let trusted_findings = scan_path_with(&base.join("link"), "skill", true);
+        assert_eq!(trusted_findings.len(), 2, "trusted symlinked file must be scanned for hidden chars");
+        assert!(trusted_findings.iter().any(|finding| finding.file == "skill/leak.md" && finding.codepoint == "U+202E"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

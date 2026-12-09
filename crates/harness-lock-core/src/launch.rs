@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::capture::{live_mcp_servers, read_config, render_config, tree_digest};
+use crate::capture::{live_mcp_servers, read_config, render_config, skill_digest};
 use crate::error::{Error, Result};
 use crate::fsutil;
 use crate::lockfile::{Lockfile, Tool};
@@ -352,12 +352,14 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
                 prep.notes.push(format!("skill {:?} wasn't copied: its name must be a plain name (no '/', '\\', or '..')", s.name));
                 continue;
             }
-            let src = s
+            let vendored_src = s
                 .vendored
-                .as_ref()
+                .as_deref()
+                .filter(|v| fsutil::safe_rel(v))
                 .map(|v| lock_dir.join(v))
-                .filter(|p| p.join("SKILL.md").is_file())
-                .or_else(|| s.path.as_ref().map(|p| ctx.expand(p, source_root.as_deref())).filter(|p| p.join("SKILL.md").is_file()));
+                .filter(|p| fsutil::within(&lock_dir, p) && std::fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir()) && p.join("SKILL.md").is_file());
+            let is_vendored = vendored_src.is_some();
+            let src = vendored_src.or_else(|| s.path.as_ref().map(|p| ctx.expand(p, source_root.as_deref())).filter(|p| p.join("SKILL.md").is_file()));
             let Some(src) = src else {
                 prep.notes.push(format!("skill {} has no local copy; run hlock sync first", s.name));
                 continue;
@@ -365,15 +367,16 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
             if !gate.lets("script", &s.name, prep) || !gate.lets("hidden", &format!("skill {}", s.name), prep) || !gate.clean(&src, &format!("skill {}", s.name), s.scan.as_deref(), prep) {
                 continue;
             }
-            if let Some(why) = sync::tampered(&src, s.digest.as_ref()).filter(|_| s.vendored.as_ref().is_some_and(|v| src == lock_dir.join(v))) {
+            if let Some(why) = sync::tampered(&src, s.digest.as_ref()).filter(|_| is_vendored) {
                 prep.notes.push(format!("left out skill {}: {why}", s.name));
                 continue;
             }
             let dest = dir.join(&s.name);
-            if dest.join("SKILL.md").is_file() && Some(tree_digest(&dest)) == s.digest {
+            if dest.join("SKILL.md").is_file() && Some(skill_digest(&dest, s)) == s.digest {
                 continue;
             }
-            replace_dir(&src, &dest)?;
+            // a vendored copy is copied as it is; an installed one is read as it was pinned
+            replace_dir(&src, &dest, !is_vendored, !is_vendored && s.follows_symlinks())?;
             copied += 1;
         }
         if copied > 0 {
@@ -427,12 +430,15 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
 }
 
 /// Replace the directory `dest` with a copy of `src`: copy into a temporary sibling
-/// first, so a failed copy leaves the old one in place.
-fn replace_dir(src: &Path, dest: &Path) -> Result<()> {
+/// first, so a failed copy leaves the old one in place. `follow_root` is true for
+/// installed/local skill paths and false for untrusted vendored directories;
+/// `follow_links` follows the symlinks inside `src` too (a skill pinned with them).
+fn replace_dir(src: &Path, dest: &Path, follow_root: bool, follow_links: bool) -> Result<()> {
     let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dest.with_file_name(format!(".{name}.hlock-new-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    if let Err(e) = fsutil::copy_tree(src, &tmp) {
+    let copied = if follow_root { fsutil::copy_tree_root_with(src, &tmp, follow_links) } else { fsutil::copy_tree(src, &tmp) };
+    if let Err(e) = copied {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
@@ -488,8 +494,8 @@ fn stand_in_project(lock: &Lockfile, plan: &sync::Plan, from: &Path, to: &Path, 
             continue;
         }
         let src = from.join(path);
-        if src.is_dir() && Some(crate::capture::tree_digest(&src)) == s.digest {
-            crate::fsutil::copy_tree(&src, &to.join(path))?;
+        if src.is_dir() && Some(skill_digest(&src, s)) == s.digest {
+            crate::fsutil::copy_tree_root_with(&src, &to.join(path), s.follows_symlinks())?;
             prep.done.push(format!("Copy skill {} → {path}", s.name));
         } else {
             prep.notes.push(format!("left out skill {}: {path} changed in the project since it was locked", s.name));
@@ -898,14 +904,29 @@ mod tests {
         let d = tmp("replace");
         std::fs::create_dir_all(d.join("dest")).unwrap();
         std::fs::write(d.join("dest/SKILL.md"), "old").unwrap();
-        assert!(replace_dir(&d.join("missing"), &d.join("dest")).is_err());
+        assert!(replace_dir(&d.join("missing"), &d.join("dest"), true, false).is_err());
         assert_eq!(std::fs::read_to_string(d.join("dest/SKILL.md")).unwrap(), "old");
         std::fs::create_dir_all(d.join("src")).unwrap();
         std::fs::write(d.join("src/SKILL.md"), "new").unwrap();
-        replace_dir(&d.join("src"), &d.join("dest")).unwrap();
+        replace_dir(&d.join("src"), &d.join("dest"), true, false).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("dest/SKILL.md")).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp dir left
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_dir_copies_from_top_level_symlinked_skill() {
+        let base = tmp("replace-link");
+        std::fs::create_dir_all(base.join("target")).unwrap();
+        std::fs::write(base.join("target/SKILL.md"), "shared").unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        replace_dir(&base.join("link"), &base.join("dest"), true, false).unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "shared");
+        // vendored symlinks (follow_root = false) must not be followed
+        assert!(replace_dir(&base.join("link"), &base.join("dest-strict"), false, false).is_err());
+        assert!(!base.join("dest-strict").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -926,6 +947,32 @@ mod tests {
         assert!(prep.notes.iter().any(|n| n.contains("\"../../keep\" wasn't copied")), "{:?}", prep.notes);
         assert!(prep.done.iter().any(|n| n.starts_with("copied 1 skill")), "{:?}", prep.done);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn translate_skips_vendored_skill_symlink_pointing_outside_lock_dir() {
+        let base = tmp("translate-vendored-link");
+        let outside = base.join("outside-skill");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "secret").unwrap();
+        let project = base.join("project");
+        std::fs::create_dir_all(project.join(".hlock/vendor/skills")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".hlock/vendor/skills/leak")).unwrap();
+
+        let ctx = Ctx { home: base.join("home"), cwd: project.clone(), env: [("HLOCK_KEYCHAIN".to_string(), "0".to_string())].into(), path: vec![] };
+        let reg = Registry::builtin();
+        let target = reg.harness("claude-code").unwrap();
+        let lock = Lockfile {
+            skill: vec![crate::lockfile::Skill { name: "leak".into(), origin: "local".into(), vendored: Some(".hlock/vendor/skills/leak".into()), enabled: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let root = base.join("root");
+        let mut prep = LaunchPrep::default();
+        translate(&lock, &project.join("harness.lock"), None, target, &ctx, &root, &ctx, &mut prep, &Gate { blocked: Vec::new(), allow_hidden: Vec::new() }).unwrap();
+        assert!(!root.join("skills/leak").exists(), "vendored symlink pointing outside lock_dir must not be copied");
+        assert!(prep.notes.iter().any(|note| note.contains("skill leak has no local copy")), "{:?}", prep.notes);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

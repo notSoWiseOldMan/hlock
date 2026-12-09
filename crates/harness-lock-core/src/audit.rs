@@ -121,7 +121,8 @@ pub fn scan_capture(lock: &mut Lockfile, profile: &HarnessProfile, ctx: &Ctx, ve
     };
     for s in lock.skill.iter_mut().filter(|s| !matches!(s.origin.as_str(), "harness-builtin" | "bundled")) {
         let Some(path) = s.path.as_deref().map(|p| ctx.expand(p, Some(&root))) else { continue };
-        let f = crate::scan::scan_path(&path, s.path.as_deref().unwrap_or(&s.name));
+        // a skill pinned following its symlinks is scanned the same way
+        let f = crate::scan::scan_path_with(&path, s.path.as_deref().unwrap_or(&s.name), s.follows_symlinks() || crate::fsutil::trust_symlinks());
         note("skill", &s.name, &f);
         s.scan = Some(crate::scan::summary(&f));
     }
@@ -381,7 +382,7 @@ pub fn run(lock_path: &Path, reg: &crate::profiles::Registry, ctx: &Ctx, ci: boo
     }
     for c in contents.iter().filter(|c| c.from == "vendored" && c.kind != "config") {
         for f in crate::scan::text_files(&c.path) {
-            let Ok(text) = crate::fsutil::read_regular_text(&f, 2 << 20) else { continue };
+            let Ok(text) = crate::fsutil::read_skill_text(&f, 2 << 20, crate::fsutil::trust_symlinks()) else { continue };
             if crate::capture::redact_text(&text) != text {
                 let rel = f.strip_prefix(&dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| f.display().to_string());
                 secrets.push(problem("secrets", "warning", &rel, "hlock/secrets/value", format!("{} {}: {rel} has a word that looks like a credential; check it isn't one before committing", c.kind, c.name)));
