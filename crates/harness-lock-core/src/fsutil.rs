@@ -483,6 +483,28 @@ mod tests {
         assert_eq!(copy_tree_root_with(&base.join("target"), &base.join("dest"), true).unwrap(), 2);
         assert_eq!(fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "ok");
         assert_eq!(fs::read_to_string(base.join("dest/sub/shared.txt")).unwrap(), "linked");
+        // dangling interior symlink is skipped when trusting symlinks
+        std::os::unix::fs::symlink(base.join("does-not-exist"), base.join("target/sub/dangling")).unwrap();
+        assert_eq!(copy_tree_root_with(&base.join("target"), &base.join("dest2"), true).unwrap(), 2);
+        assert!(!base.join("dest2/sub/dangling").exists());
+        // missing source still propagates error
+        assert!(copy_tree_root_with(&base.join("missing"), &base.join("dest3"), true).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_skill_file_respects_trust_symlink_and_refuses_fifos() {
+        let base = tmp("read-skill");
+        fs::write(base.join("target.txt"), "hello world").unwrap();
+        std::os::unix::fs::symlink(base.join("target.txt"), base.join("link.txt")).unwrap();
+        assert!(read_skill_file(&base.join("link.txt"), 100, false).is_err());
+        assert_eq!(read_skill_file(&base.join("link.txt"), 5, true).unwrap(), b"hello");
+
+        let fifo = std::ffi::CString::new(base.join("pipe").to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_skill_file(&base.join("pipe"), 100, true).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 

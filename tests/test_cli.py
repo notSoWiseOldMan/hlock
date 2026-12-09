@@ -180,3 +180,15 @@ entrypoint = "triage.agent:run"
     assert rows["triage"]["kind"] == "custom"
     r = invoke("harness", "show", "triage")
     assert "triage.agent:run" in r.output and "pypi:pydantic-ai" in r.output
+
+
+def test_hoist_global_options_trust_symlink_boundaries():
+    from hlock.cli import _hoist_global_options
+
+    assert _hoist_global_options(["pin", "--user", "--trust-symlink"]) == ["--trust-symlink", "pin", "--user"]
+    # anything after `--` stays untouched
+    assert _hoist_global_options(["pin", "--", "--trust-symlink"]) == ["pin", "--", "--trust-symlink"]
+    # launch and meta launch are passthrough commands: flag must precede them
+    assert _hoist_global_options(["launch", "harness.lock", "--trust-symlink"]) == ["launch", "harness.lock", "--trust-symlink"]
+    assert _hoist_global_options(["--trust-symlink", "launch", "harness.lock"]) == ["--trust-symlink", "launch", "harness.lock"]
+    assert _hoist_global_options(["meta", "launch", "--trust-symlink"]) == ["meta", "launch", "--trust-symlink"]
