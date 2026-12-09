@@ -262,3 +262,31 @@ def test_upgrade_explains_a_pinned_lock(home):
     assert invoke("pin", "--user", "--harness", "claude").exit_code == 0
     r = invoke("upgrade", "--all")
     assert r.exit_code == 1 and "pinned lock" in r.output and "hlock pin" in r.output, r.output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="posix symlinks")
+def test_pin_trust_symlink_follows_interior_skill_symlinks(home):
+    shared_doc = home / "shared.md"
+    shared_doc.write_text("shared notes\n")
+    skill_dir = home / ".claude/skills/my-skill"
+    (skill_dir / "shared.md").symlink_to(shared_doc)
+
+    # default: interior symlink is skipped (not vendored)
+    default_res = invoke("pin", "--user", "--harness", "claude")
+    assert default_res.exit_code == 0, default_res.output
+    default_lock = json.loads(invoke("show", "--json").output)
+    default_vendored = Path(default_lock["skill"][0]["vendored"])
+    assert not (default_vendored / "shared.md").exists()
+
+    # with --trust-symlink (hoisted after subcommand too): interior symlink is followed
+    trusted_res = invoke("pin", "--user", "--harness", "claude", "--trust-symlink")
+    assert trusted_res.exit_code == 0, trusted_res.output
+    trusted_lock = json.loads(invoke("show", "--json").output)
+    trusted_vendored = Path(trusted_lock["skill"][0]["vendored"])
+    assert (trusted_vendored / "shared.md").read_text() == "shared notes\n"
+
+    # subsequent run without --trust-symlink resets to default non-following behavior
+    reset_res = invoke("pin", "--user", "--harness", "claude")
+    assert reset_res.exit_code == 0, reset_res.output
+    reset_lock = json.loads(invoke("show", "--json").output)
+    assert not (Path(reset_lock["skill"][0]["vendored"]) / "shared.md").exists()

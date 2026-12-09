@@ -784,29 +784,59 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
 }
 
 /// Files under `dir` (sorted, relative), skipping VCS metadata and OS litter.
-/// Symlinks inside it are never followed (a link to `~/.ssh` isn't vendored, and a link
-/// to a parent can't loop); they're listed in the second vector.
+/// Symlinks inside it follow the active `--trust-symlink` setting: skipped and listed in
+/// the second vector by default, or resolved via OS `fs::metadata` (with loop protection)
+/// when trusted.
 fn walk(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    fn rec(base: &Path, dir: &Path, out: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
+    walk_with(dir, crate::fsutil::trust_symlinks())
+}
+
+fn walk_with(dir: &Path, trust_symlink: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn rec(
+        base: &Path,
+        dir: &Path,
+        meta_fn: crate::fsutil::MetadataFn,
+        trust_symlink: bool,
+        active_dirs: &mut BTreeSet<PathBuf>,
+        out: &mut Vec<PathBuf>,
+        links: &mut Vec<PathBuf>,
+    ) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
             if matches!(name.as_str(), ".git" | ".DS_Store" | "__pycache__" | "node_modules") {
                 continue;
             }
-            let p = e.path();
-            let rel = || p.strip_prefix(base).map(Path::to_path_buf).ok();
-            // the entry's own type: a symlink is a symlink, whatever it points to
-            match e.file_type() {
-                Ok(t) if t.is_symlink() => links.extend(rel()),
-                Ok(t) if t.is_dir() => rec(base, &p, out, links),
-                Ok(t) if t.is_file() => out.extend(rel()),
+            let entry_path = entry.path();
+            let rel = || entry_path.strip_prefix(base).map(Path::to_path_buf).ok();
+            match meta_fn(&entry_path) {
+                Ok(meta) if meta.file_type().is_symlink() => links.extend(rel()),
+                Ok(meta) if meta.is_dir() => {
+                    if trust_symlink {
+                        let Ok(real_dir) = std::fs::canonicalize(&entry_path) else { continue };
+                        if !active_dirs.insert(real_dir.clone()) {
+                            continue;
+                        }
+                        rec(base, &entry_path, meta_fn, trust_symlink, active_dirs, out, links);
+                        active_dirs.remove(&real_dir);
+                    } else {
+                        rec(base, &entry_path, meta_fn, trust_symlink, active_dirs, out, links);
+                    }
+                }
+                Ok(meta) if meta.is_file() => out.extend(rel()),
                 _ => {}
             }
         }
     }
+    let meta_fn = crate::fsutil::skill_metadata_fn(trust_symlink);
+    let mut active_dirs = BTreeSet::new();
+    if trust_symlink {
+        if let Ok(real_root) = std::fs::canonicalize(dir) {
+            active_dirs.insert(real_root);
+        }
+    }
     let (mut out, mut links) = (Vec::new(), Vec::new());
-    rec(dir, dir, &mut out, &mut links);
+    rec(dir, dir, meta_fn, trust_symlink, &mut active_dirs, &mut out, &mut links);
     out.sort();
     links.sort();
     (out, links)
@@ -2496,6 +2526,26 @@ mod tests {
         std::fs::remove_file(sk.join("key")).unwrap();
         std::fs::remove_file(sk.join("sub/loop")).unwrap();
         assert_eq!(tree_digest(&sk), digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_with_trust_symlink_follows_interior_links_and_stops_loops() {
+        let base = scratch("walk-trust-symlink");
+        let skill_dir = base.join("skill");
+        std::fs::create_dir_all(skill_dir.join("sub")).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: s\n---\n").unwrap();
+        std::fs::write(base.join("shared.md"), "shared").unwrap();
+        std::os::unix::fs::symlink(base.join("shared.md"), skill_dir.join("shared.md")).unwrap();
+        std::os::unix::fs::symlink(&skill_dir, skill_dir.join("sub/loop")).unwrap();
+
+        let (trusted_files, trusted_links) = walk_with(&skill_dir, true);
+        assert_eq!(trusted_files, [PathBuf::from("SKILL.md"), PathBuf::from("shared.md")]);
+        assert!(trusted_links.is_empty());
+
+        let (default_files, default_links) = walk_with(&skill_dir, false);
+        assert_eq!(default_files, [PathBuf::from("SKILL.md")]);
+        assert_eq!(default_links, [PathBuf::from("shared.md"), PathBuf::from("sub/loop")]);
     }
 
     #[cfg(unix)]

@@ -270,26 +270,60 @@ pub fn scan_value(v: &serde_json::Value, file: &str) -> Vec<Finding> {
     out
 }
 
-/// Files under `root` (or `root` itself), sorted, not following symlinks and skipping `.git`.
+/// Files under `root` (or `root` itself), sorted, skipping `.git`. Interior symlinks
+/// follow the active `--trust-symlink` setting (skipped by default; resolved via OS
+/// `fs::metadata` with loop protection when trusted).
 fn files(root: &Path) -> Vec<PathBuf> {
-    fn rec(d: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            if e.file_name() == ".git" || t.is_symlink() {
+    files_with(root, crate::fsutil::trust_symlinks())
+}
+
+fn files_with(root: &Path, trust_symlink: bool) -> Vec<PathBuf> {
+    fn rec(
+        dir: &Path,
+        meta_fn: crate::fsutil::MetadataFn,
+        trust_symlink: bool,
+        active_dirs: &mut std::collections::BTreeSet<PathBuf>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            if entry.file_name() == ".git" {
                 continue;
             }
-            if t.is_dir() {
-                rec(&e.path(), out);
-            } else if t.is_file() {
-                out.push(e.path());
+            let entry_path = entry.path();
+            let Ok(meta) = meta_fn(&entry_path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if trust_symlink {
+                    let Ok(real_dir) = std::fs::canonicalize(&entry_path) else { continue };
+                    if !active_dirs.insert(real_dir.clone()) {
+                        continue;
+                    }
+                    rec(&entry_path, meta_fn, trust_symlink, active_dirs, out);
+                    active_dirs.remove(&real_dir);
+                } else {
+                    rec(&entry_path, meta_fn, trust_symlink, active_dirs, out);
+                }
+            } else if meta.is_file() {
+                out.push(entry_path);
             }
         }
     }
+    let meta_fn = crate::fsutil::skill_metadata_fn(trust_symlink);
+    let mut active_dirs = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     match std::fs::metadata(root) {
-        Ok(m) if m.is_file() => out.push(root.to_path_buf()),
-        Ok(m) if m.is_dir() => rec(root, &mut out),
+        Ok(meta) if meta.is_file() => out.push(root.to_path_buf()),
+        Ok(meta) if meta.is_dir() => {
+            if trust_symlink {
+                if let Ok(real_root) = std::fs::canonicalize(root) {
+                    active_dirs.insert(real_root);
+                }
+            }
+            rec(root, meta_fn, trust_symlink, &mut active_dirs, &mut out);
+        }
         _ => {}
     }
     out.sort();
@@ -503,6 +537,8 @@ mod tests {
         let findings = scan_path(&base.join("link"), "skill");
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].file, "skill/SKILL.md");
+        let trusted = files_with(&base.join("link"), true);
+        assert_eq!(trusted.len(), 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
