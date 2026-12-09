@@ -833,7 +833,7 @@ pub(crate) fn is_executable(_p: &Path) -> bool {
 /// can run.
 pub fn skill_scripts(skill: &Path) -> Vec<String> {
     let dir = skill.join("scripts");
-    if !dir.is_dir() {
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
         return Vec::new();
     }
     crate::scan::text_files(&dir).iter().filter_map(|p| p.strip_prefix(&dir).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).collect()
@@ -2496,6 +2496,12 @@ mod tests {
         std::fs::remove_file(sk.join("key")).unwrap();
         std::fs::remove_file(sk.join("sub/loop")).unwrap();
         assert_eq!(tree_digest(&sk), digest);
+        // an interior scripts/ symlink is not traversed by skill_scripts
+        let outside_scripts = d.join("outside-scripts");
+        std::fs::create_dir_all(&outside_scripts).unwrap();
+        std::fs::write(outside_scripts.join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&outside_scripts, sk.join("scripts")).unwrap();
+        assert!(skill_scripts(&sk).is_empty(), "interior scripts/ symlink must not be followed");
     }
 
     #[cfg(unix)]

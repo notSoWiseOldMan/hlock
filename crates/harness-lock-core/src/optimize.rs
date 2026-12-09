@@ -217,12 +217,32 @@ pub fn write_seed(base: Option<&Lockfile>, profile: Option<&crate::profiles::Har
     }
     for s in base.map(|l| l.skill.as_slice()).unwrap_or_default().iter().filter(|s| s.enabled) {
         let source = s.source.as_deref().and_then(|p| p.strip_prefix("./"));
-        let Some(dir) = located(lock_dir, s.vendored.as_deref(), &[s.path.as_deref(), source]).filter(|d| d.join("SKILL.md").is_file()) else { continue };
+        let vendored_dir = s
+            .vendored
+            .as_deref()
+            .filter(|v| crate::fsutil::safe_rel(v))
+            .map(|v| lock_dir.join(v))
+            .filter(|p| crate::fsutil::within(lock_dir, p) && std::fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir()) && p.join("SKILL.md").is_file());
+        let is_vendored = vendored_dir.is_some();
+        let Some(dir) = vendored_dir.or_else(|| {
+            [s.path.as_deref(), source]
+                .into_iter()
+                .flatten()
+                .filter(|p| plain_path(p))
+                .map(|p| lock_dir.join(p))
+                .find(|d| d.join("SKILL.md").is_file())
+        }) else {
+            continue;
+        };
         if !crate::fsutil::plain_name(&s.name) {
             continue;
         }
         let id = format!("skills/{}", s.name);
-        crate::fsutil::copy_tree_root(&dir, &dest.join(&id))?;
+        if is_vendored {
+            crate::fsutil::copy_tree(&dir, &dest.join(&id))?;
+        } else {
+            crate::fsutil::copy_tree_root(&dir, &dest.join(&id))?;
+        }
         let why = if !can("skill") {
             Some("not in [tune] edit".to_string())
         } else if s.dep.declared {
