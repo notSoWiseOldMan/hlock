@@ -536,13 +536,17 @@ fn vendored_path(lock_dir: &Path, rel: &str) -> Option<PathBuf> {
     (fsutil::safe_rel(rel) && fsutil::within(lock_dir, &p)).then_some(p)
 }
 
-/// Whether `p` is strictly under one of `dirs` (never one of them itself).
+/// Whether `p` is strictly under one of `dirs` (never one of them itself). Checks `p`'s
+/// resolved parent rather than following a symlink at `p` itself, so a symlinked skill
+/// directory (e.g. `~/.claude/skills/foo -> ~/.agents/skills/foo`) is allowed while
+/// traversal and symlinked parent directories escaping `dirs` are still rejected.
 fn under_any(p: &Path, dirs: &[PathBuf]) -> bool {
-    let real = fsutil::resolve(p);
-    dirs.iter().any(|d| {
-        let d = fsutil::resolve(d);
-        real.starts_with(&d) && real != d
-    })
+    let norm = fsutil::normalize(&fsutil::absolute(p));
+    let Some(parent) = norm.parent().filter(|_| norm.file_name().is_some()) else {
+        return false;
+    };
+    let parent_real = fsutil::resolve(parent);
+    dirs.iter().any(|dir| parent_real.starts_with(fsutil::resolve(dir)))
 }
 
 /// A skill's `git+<url>@<commit>#path=<subpath>` source, split.
@@ -1930,14 +1934,16 @@ fn runtime_steps(rt: &Runtime, used: &BTreeSet<(String, String)>, reg: &Registry
 // --------------------------------------------------------------------------- //
 
 fn backup(path: &Path) -> Result<Option<PathBuf>> {
-    if !path.exists() {
+    if std::fs::symlink_metadata(path).is_err() {
         return Ok(None);
     }
     let bak = PathBuf::from(format!("{}.hlock-bak", path.display()));
-    if bak.is_dir() {
-        std::fs::remove_dir_all(&bak)?;
-    } else if bak.exists() {
-        std::fs::remove_file(&bak)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&bak) {
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&bak)?;
+        } else {
+            std::fs::remove_file(&bak)?;
+        }
     }
     std::fs::rename(path, &bak)?;
     Ok(Some(bak))
@@ -2497,6 +2503,43 @@ mod tests {
         let s = step(&plan, "decider-skip:settings");
         assert!(s.status == "manual" && s.reason.contains("isn't a claude-code hook event hlock answers"), "{s:?}");
         assert!(!plan.steps.iter().any(|s| matches!(s.action, Some(Action::WriteHooks { .. }))), "nothing to write");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_skill_dir_matches_lock_and_survives_exact_sync() {
+        let (_dir, ctx) = sandbox("symlink-skill");
+        let shared = ctx.home.join(".agents/skills/shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: shared\n---\n").unwrap();
+        let claude_skills = ctx.home.join(".claude/skills");
+        std::fs::create_dir_all(&claude_skills).unwrap();
+        std::os::unix::fs::symlink(&shared, claude_skills.join("shared")).unwrap();
+        // a symlinked parent directory escaping skill_dirs must still be refused
+        let outside = ctx.home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, claude_skills.join("escape")).unwrap();
+
+        let digest = tree_digest(&shared);
+        let lock = Lockfile {
+            harness: Harness { name: "claude-code".into(), ..Default::default() },
+            skill: vec![
+                Skill { name: "shared".into(), origin: "local".into(), path: Some("{root}/skills/shared".into()), digest: Some(digest), enabled: true, ..Default::default() },
+                Skill { name: "evil".into(), origin: "local".into(), path: Some("{root}/skills/escape/evil".into()), enabled: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let reg = Registry::builtin();
+        let opts = SyncOptions { in_place: true, exact: true, ..Default::default() };
+        let plan = super::plan(&lock, &ctx.cwd.join("harness.lock"), &reg, &ctx, &opts).unwrap();
+
+        let shared_step = step(&plan, "skill:shared");
+        assert_eq!(shared_step.status, "satisfied", "{shared_step:?}");
+        assert!(!plan.steps.iter().any(|st| st.id == "skill-extra:shared"), "exact sync must not remove a locked symlinked skill");
+
+        let evil_step = step(&plan, "skill:evil");
+        assert_eq!(evil_step.status, "manual", "{evil_step:?}");
+        assert!(evil_step.reason.contains("outside Claude Code's skill directories"), "{evil_step:?}");
     }
 
     #[test]

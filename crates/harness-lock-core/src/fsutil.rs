@@ -114,15 +114,28 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<usize> {
     if meta.file_type().is_symlink() {
         return Ok(0);
     }
+    copy_tree_with_meta(from, to, &meta)
+}
+
+/// Copy `from` (a file or directory tree) to `to`, letting the OS resolve a symlink at
+/// `from` itself while still skipping symlinks inside the tree and replacing symlinks at
+/// `to`. Used for installed or local skill directories that may be symlinked across
+/// harnesses.
+pub fn copy_tree_root(from: &Path, to: &Path) -> Result<usize> {
+    let meta = fs::metadata(from)?;
+    copy_tree_with_meta(from, to, &meta)
+}
+
+fn copy_tree_with_meta(from: &Path, to: &Path, meta: &fs::Metadata) -> Result<usize> {
     if meta.is_dir() {
         clear_symlink(to)?;
         fs::create_dir_all(to)?;
-        let mut n = 0;
-        for e in fs::read_dir(from)? {
-            let e = e?;
-            n += copy_tree(&e.path(), &to.join(e.file_name()))?;
+        let mut copied_count = 0;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copied_count += copy_tree(&entry.path(), &to.join(entry.file_name()))?;
         }
-        Ok(n)
+        Ok(copied_count)
     } else if meta.is_file() {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
@@ -316,6 +329,21 @@ mod tests {
         std::os::unix::fs::symlink(d.join("src"), d.join("top")).unwrap();
         assert_eq!(copy_tree(&d.join("top"), &d.join("dst2")).unwrap(), 0);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_root_follows_top_level_symlink_but_skips_interior_symlinks() {
+        let base = tmp("copy-root");
+        fs::create_dir_all(base.join("target/sub")).unwrap();
+        fs::write(base.join("target/SKILL.md"), "ok").unwrap();
+        fs::write(base.join("secret"), "private").unwrap();
+        std::os::unix::fs::symlink(base.join("secret"), base.join("target/sub/leak")).unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        assert_eq!(copy_tree_root(&base.join("link"), &base.join("dest")).unwrap(), 1);
+        assert_eq!(fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "ok");
+        assert!(!base.join("dest/sub/leak").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

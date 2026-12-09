@@ -1508,6 +1508,7 @@ pub fn capture(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Opt
             }
             let name = plain_skill_name(&sk, &mut warnings);
             let project = is_project_path(&sk, &root, ctx);
+            let in_repo = project && is_project_path(&real, &root, ctx);
             let builtin = is_builtin_dir || builtin_dirs.iter().any(|b| sk.starts_with(b)) || builtins.contains(&name);
             // a harness's built-in skills come with its version, so they're always recorded
             if !project && !builtin && !users.allows(Some(&sk)) {
@@ -1531,7 +1532,7 @@ pub fn capture(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Opt
                 s.provided_by = Some(format!("harness:{}", profile.id));
             } else if realstr.contains("/plugins/") || realstr.contains("/node_modules/") {
                 s.origin = "bundled".into();
-            } else if project {
+            } else if in_repo {
                 s.origin = "first-party".into();
                 s.source = Some(format!("path:{}", portable_path(&sk, None, ctx)));
             } else if let Some((url, commit, rel, dirty)) = git_origin(&real, ctx) {
@@ -2495,6 +2496,28 @@ mod tests {
         std::fs::remove_file(sk.join("key")).unwrap();
         std::fs::remove_file(sk.join("sub/loop")).unwrap();
         assert_eq!(tree_digest(&sk), digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_symlink_to_outside_skill_is_vendored_not_first_party() {
+        let base = scratch("cross-scope-link");
+        let home = base.join("home");
+        let project = base.join("project");
+        let shared = home.join(".agents/skills/shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: shared\n---\n").unwrap();
+        std::fs::create_dir_all(project.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(&shared, project.join(".claude/skills/shared")).unwrap();
+
+        let ctx = Ctx { home: home.clone(), cwd: project.clone(), env: Default::default(), path: Vec::new() };
+        let reg = crate::profiles::Registry::builtin();
+        let profile = reg.harness("claude-code").unwrap();
+        let cap = capture(profile, &reg, &ctx, None, &UserScope::None).unwrap();
+        let skill = cap.lock.skill.iter().find(|entry| entry.name == "shared").expect("shared skill captured");
+        assert_eq!(skill.scope.as_deref(), Some("project"));
+        assert_eq!(skill.origin, "local", "symlink pointing outside project must not be first-party");
+        assert!(skill.vendored.is_some(), "out-of-repo symlink target must be vendored");
     }
 
     #[cfg(unix)]

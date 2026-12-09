@@ -287,7 +287,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    match std::fs::symlink_metadata(root) {
+    match std::fs::metadata(root) {
         Ok(m) if m.is_file() => out.push(root.to_path_buf()),
         Ok(m) if m.is_dir() => rec(root, &mut out),
         _ => {}
@@ -488,5 +488,21 @@ mod tests {
         assert_eq!(strip_path(&d).unwrap().len(), 1);
         assert_eq!(std::fs::read_to_string(d.join("sub/a.md")).unwrap(), "xy");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_path_follows_top_level_symlink_but_skips_interior_symlinks() {
+        let base = std::env::temp_dir().join(format!("hlock-scan-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("target")).unwrap();
+        std::fs::write(base.join("target/SKILL.md"), "x\u{202E}y").unwrap();
+        std::fs::write(base.join("outside.md"), "z\u{202E}w").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.md"), base.join("target/leak.md")).unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        let findings = scan_path(&base.join("link"), "skill");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].file, "skill/SKILL.md");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -857,9 +857,10 @@ pub fn trees_dir(project: &Path) -> PathBuf {
 }
 
 /// The digest of a dependency's content: a tree digest for a directory, `sha256` of the
-/// bytes for a file.
+/// bytes for a file. Follows a symlink at `p` itself (OS resolution at the top level),
+/// while `tree_digest` still skips symlinks inside the directory.
 pub fn content_digest(p: &Path) -> Result<String> {
-    let meta = std::fs::symlink_metadata(p).map_err(|e| crate::error::io_at(p, e))?;
+    let meta = std::fs::metadata(p).map_err(|e| crate::error::io_at(p, e))?;
     if meta.is_dir() {
         Ok(crate::capture::tree_digest(p))
     } else if meta.is_file() {
@@ -894,14 +895,14 @@ pub fn store(project: &Path, from: &Path) -> Result<(String, PathBuf)> {
     std::fs::create_dir_all(&root).map_err(|e| crate::error::io_at(&root, e))?;
     let staged = root.join(format!(".{hex}.hlock-new-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staged);
-    let is_file = std::fs::symlink_metadata(from).is_ok_and(|m| m.is_file());
+    let is_file = std::fs::metadata(from).is_ok_and(|m| m.is_file());
     let copied = (|| -> Result<()> {
         if is_file {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-            crate::fsutil::copy_tree(from, &staged.join(&name))?;
+            crate::fsutil::copy_tree_root(from, &staged.join(&name))?;
             std::fs::write(staged.join(".hlock-file"), &name)?;
         } else {
-            crate::fsutil::copy_tree(from, &staged)?;
+            crate::fsutil::copy_tree_root(from, &staged)?;
         }
         Ok(())
     })();
@@ -1580,8 +1581,9 @@ pub fn set_aside(path: &Path, project: &Path) -> Result<PathBuf> {
     }
     if std::fs::rename(path, &dest).is_err() {
         // another filesystem: copy, then remove
-        crate::fsutil::copy_tree(path, &dest)?;
-        if path.is_dir() {
+        let is_real_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        crate::fsutil::copy_tree_root(path, &dest)?;
+        if is_real_dir {
             std::fs::remove_dir_all(path).map_err(|e| crate::error::io_at(path, e))?;
         } else {
             std::fs::remove_file(path).map_err(|e| crate::error::io_at(path, e))?;
@@ -1607,7 +1609,7 @@ fn place_content(content: &Path, dest: &Path, digest: Option<&str>, env: &Env, w
         set_aside(dest, &env.project)?;
     }
     if content.is_dir() {
-        crate::fsutil::copy_tree(content, dest)?;
+        crate::fsutil::copy_tree_root(content, dest)?;
     } else {
         let bytes = std::fs::read(content).map_err(|e| crate::error::io_at(content, e))?;
         crate::fsutil::write_atomic(dest, bytes)?;
@@ -1643,7 +1645,7 @@ pub fn install(r: &mut Resolved, env: &Env) -> Result<Installed> {
                 if std::fs::symlink_metadata(&vdest).is_ok() {
                     set_aside(&vdest, &env.project)?;
                 }
-                crate::fsutil::copy_tree(&content, &vdest)?;
+                crate::fsutil::copy_tree_root(&content, &vdest)?;
                 s.vendored = Some(rel);
             }
             if place_content(&content, &dest, s.digest.as_deref(), env, &format!("skill {}", s.name))? {
@@ -3425,5 +3427,28 @@ mod tests {
         let tags: Vec<String> = ["1.3.0", "v1.2.0"].map(String::from).to_vec();
         assert_eq!(tag_versions(&tags, "sql").iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["v1.2.0"]);
         assert_eq!(lenient_version("2025.1.1").unwrap().major, 2025);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_digest_and_store_follow_top_level_symlink() {
+        let base = std::env::temp_dir().join(format!("hlock-deps-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("agents/skills/review");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "---\nname: review\n---\n").unwrap();
+        let link = base.join("claude/skills/review");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let expected = crate::capture::tree_digest(&target);
+        assert_eq!(content_digest(&link).unwrap(), expected);
+
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (stored_digest, stored_path) = store(&project, &link).unwrap();
+        assert_eq!(stored_digest, expected);
+        assert!(stored_path.join("SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -222,7 +222,7 @@ pub fn write_seed(base: Option<&Lockfile>, profile: Option<&crate::profiles::Har
             continue;
         }
         let id = format!("skills/{}", s.name);
-        crate::fsutil::copy_tree(&dir, &dest.join(&id))?;
+        crate::fsutil::copy_tree_root(&dir, &dest.join(&id))?;
         let why = if !can("skill") {
             Some("not in [tune] edit".to_string())
         } else if s.dep.declared {

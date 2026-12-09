@@ -432,7 +432,7 @@ fn replace_dir(src: &Path, dest: &Path) -> Result<()> {
     let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dest.with_file_name(format!(".{name}.hlock-new-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    if let Err(e) = fsutil::copy_tree(src, &tmp) {
+    if let Err(e) = fsutil::copy_tree_root(src, &tmp) {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
@@ -489,7 +489,7 @@ fn stand_in_project(lock: &Lockfile, plan: &sync::Plan, from: &Path, to: &Path, 
         }
         let src = from.join(path);
         if src.is_dir() && Some(crate::capture::tree_digest(&src)) == s.digest {
-            crate::fsutil::copy_tree(&src, &to.join(path))?;
+            crate::fsutil::copy_tree_root(&src, &to.join(path))?;
             prep.done.push(format!("Copy skill {} → {path}", s.name));
         } else {
             prep.notes.push(format!("left out skill {}: {path} changed in the project since it was locked", s.name));
@@ -906,6 +906,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("dest/SKILL.md")).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp dir left
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_dir_copies_from_top_level_symlinked_skill() {
+        let base = tmp("replace-link");
+        std::fs::create_dir_all(base.join("target")).unwrap();
+        std::fs::write(base.join("target/SKILL.md"), "shared").unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        replace_dir(&base.join("link"), &base.join("dest")).unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("dest/SKILL.md")).unwrap(), "shared");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
