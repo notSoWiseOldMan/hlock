@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/harness-lock-core", "crates/harness-lock-py", "crates/harness-lock", "crates/hlock"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Niels Bantilan <niels.bantilan@gmail.com>"]
